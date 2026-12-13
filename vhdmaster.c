@@ -91,7 +91,7 @@
 #ifndef IDM_DISK_RESTORE_ZBA
 #define IDM_DISK_RESTORE_ZBA 3040
 #endif
-#define GET_MFT_SEQ(idx) ((idx >= 2 && idx <= 15) ? (u64)(idx) : 1ULL)
+#define GET_MFT_SEQ(idx) ((idx >= 2) ? (u64)(idx) : 1ULL)
 #define MAKE_MFT_REF(idx) ((u64)(idx) | (GET_MFT_SEQ(idx) << 48))
 /* NTFS State */
 #define NTFS_MFT_ROOT 5
@@ -259,6 +259,7 @@ static CloseDecompressor_t pCloseDecompressor = NULL;
 #define NTFS_FL_IS_DIR 0x0002
 #define NTFS_AT_FILE_NAME 0x30
 #define NTFS_AT_DATA 0x80
+#define NTFS_AT_BITMAP 0xB0
 #define NTFS_AT_INDEX_ROOT 0x90
 #define NTFS_AT_INDEX_ALLOC 0xA0
 /* In CONSTANTS section */
@@ -294,6 +295,10 @@ static int     g_fs_entry_count = 0;
 } while(0)
 #define IDM_DISK_RESTORE_CBAK 3040
 #define IDM_IMAGE_OPEN_RAW 3004
+/* Flag constants for $AttrDef entries (offset 0x8C) */
+#define NTFS_ATTR_DEF_INDEXABLE  0x02u
+#define NTFS_ATTR_DEF_RESIDENT   0x40u
+#define NTFS_ATTR_DEF_NONRES     0x80u
 static u16 rd16le(const u8 *p);
 static u32 rd32le(const u8 *p);
 static u64 rd64le(const u8 *p);
@@ -338,12 +343,42 @@ static int cbak_extract_record(u64 offset, const char* dest_path) {
     CloseHandle(hOut);
     return 0;
 }
-static u16 rd16le(const u8 *p) { return (u16)p[0] | ((u16)p[1]<<8); }
+/*
+ * Forward declarations: ntfs_format_extend_empty() below uses these before
+ * their later prototypes/definitions, which GCC rejects ("static declaration
+ * follows non-static declaration").
+ */
+static void ntfs_format_init_record(u8 *rec, u32 mft_index, u16 flags);
+static u8* ntfs_add_attr_std_info(u8 *p, u64 ntfs_time, u32 file_attr);
+static u8* ntfs_add_attr_file_name(u8 *p, u64 parent_ref, const char *name, u64 ntfs_time, u32 flags, u64 alloc_sz, u64 data_sz, u8 namespace);
+static u8* ntfs_add_idx_root_i30(u8 *p, int is_large);
+static u8* ntfs_add_idx_root_i30_entries(u8 *p, int count, const char **names, const u64 *refs, const u32 *attrs, u64 parent_ref);
+static void ntfs_format_init_record(u8 *rec, u32 mft_index, u16 flags);
+static u8* ntfs_add_attr_std_info(u8 *p, u64 ntfs_time, u32 file_attr);
+static u8* ntfs_add_idx_root_i30(u8 *p, int is_large);
+static u8* ntfs_add_idx_root_i30_entries(u8 *p, int count, const char **names, const u64 *refs, const u32 *attrs, u64 parent_ref);
+static u8* ntfs_add_idx_root_named(u8 *p, const char *name, u32 collation_rule);   
+/* <-- add */
+static u8* ntfs_add_attr_data_res_empty(u8 *p, const char *name);                  
+/* <-- add */
+static void wr16le(u8 *p, u16 v);
 
-static u32 rd32le(const u8 *p) { return (u32)p[0] | ((u32)p[1]<<8) | ((u32)p[2]<<16) | ((u32)p[3]<<24); }
-static u32 rd32be(const u8 *p) { return ((u32)p[0]<<24) | ((u32)p[1]<<16) | ((u32)p[2]<<8) | p[3]; }
-static u64 rd64be(const u8 *p) { u64 v=0; int i; for(i=0;i<8;i++) v=(v<<8)|p[i]; return v; }
-static u64 rd64le(const u8 *p) { u64 v=0; int i; for(i=7;i>=0;i--) v=(v<<8)|p[i]; return v; }
+static void wr16le(u8 *p, u16 v);
+static void wr32le(u8 *p, u32 v);
+static int ntfs_write_mft_record(u64 rec, const u8 *buf_in);
+static int ntfs_read_mft_record(u64 rec, u8 *buf);
+static const u8* ntfs_find_attr(const u8 *rec, u32 type, int instance);
+static int ntfs_encode_run(u8 *out, u64 len, s64 lcn);
+static int ntfs_free_clusters(const u8 *runs);
+
+/*
+ * Call at the end of fs_format_ntfs_ex(), after the initial $Bitmap has been
+ * written. This creates a valid empty $Extend directory and removes the
+ * formatter's incomplete fake $UsnJrnl and other unreferenced child records.
+ */
+static int ntfs_format_extend_empty(u64 ntfs_time,
+                                    u64 extend_idx_lcn,
+                                    u32 extend_idx_clusters);
 typedef DWORD (WINAPI *RtlGetCompressionWorkSpaceSize_t)(USHORT, PULONG, PULONG);
 typedef DWORD (WINAPI *RtlCompressBuffer_t)(USHORT, PUCHAR, ULONG, PUCHAR, ULONG, ULONG, PULONG, PVOID);
 typedef DWORD (WINAPI *RtlDecompressBuffer_t)(USHORT, PUCHAR, ULONG, PUCHAR, ULONG, PULONG);
@@ -351,6 +386,11 @@ typedef DWORD (WINAPI *RtlDecompressBuffer_t)(USHORT, PUCHAR, ULONG, PUCHAR, ULO
 static RtlGetCompressionWorkSpaceSize_t pRtlGetCompressionWorkSpaceSize = NULL;
 static RtlCompressBuffer_t pRtlCompressBuffer = NULL;
 static RtlDecompressBuffer_t pRtlDecompressBuffer = NULL;
+
+static const u8 ntfs_sid_admins[16] = {
+    0x01, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05,
+    0x20, 0x00, 0x00, 0x00, 0x20, 0x02, 0x00, 0x00   /* S-1-5-32-544 */
+};
 
 static void populate_vhd_listview(void);
 static void set_local_path(const char* path);
@@ -386,13 +426,6 @@ void ShowProgress(BOOL show);
 void UpdateProgress(int percent);
 void PumpMessages(void);
 static void format_size(u64 bytes, char* buffer, int buf_size);
-static void wr16le(u8 *p, u16 v) { p[0]=(u8)v; p[1]=(u8)(v>>8); }
-static void wr32le(u8 *p, u32 v) { p[0]=(u8)v; p[1]=(u8)(v>>8); p[2]=(u8)(v>>16); p[3]=(u8)(v>>24); }
-static void wr32be(u8 *p, u32 v) { p[0]=(u8)(v>>24); p[1]=(u8)(v>>16); p[2]=(u8)(v>>8); p[3]=(u8)v; }
-static void wr64be(u8 *p, u64 v) { int i; for(i=0;i<8;i++) p[i]=(u8)(v>>(56-8*i)); }
-static void wr16be(u8 *p, u16 v) { p[0]=(u8)(v>>8); p[1]=(u8)v; }
-static void wr64le(u8 *p, u64 v) { int i; for(i=0;i<8;i++) p[i]=(u8)(v>>(8*i)); }
-
 BOOL ShowRestoreDriveSelectBox(HWND parent, char* out_drive);
 
 /* Modifies the Exclusions window to display at least 7 rows dynamically */
@@ -434,13 +467,11 @@ static void ntfs_apply_exclusions_recursive(u64 dir_ref, CloneExclusion* exclusi
 static int fs_format_ntfs_ex(int part_idx, int mark_dirty);
 static int ntfs_write_mft_record(u64 rec, const u8 *buf_in);
 static void init_indx_block(u8 *blk, u64 vcn);
-static u8* ntfs_add_attr_data_res_empty(u8 *p, const char *name);
 static u8* ntfs_add_idx_root_i30(u8 *p, int is_large);
 static u8* ntfs_add_idx_alloc_i30(u8 *p, u32 clusters, u64 lcn, u64 bytes);
 static u8* ntfs_add_idx_bitmap_i30(u8 *p, u64 bytes);
 static void append_indx_entry(u8 *blk, u64 parent_ref, const char *name, u64 child_ref, u32 file_attrs, u8 name_type, u64 alloc_sz, u64 real_sz);
 static void apply_usa_fixup(u8 *blk);
-static u8* ntfs_add_idx_root_named(u8 *p, const char *name, u32 collation_rule);
 static u8* ntfs_add_attr_volume_info(u8 *p, u8 maj, u8 min, u16 flags);
 static u8* ntfs_add_attr_data_nonres_empty_named(u8 *p, const char *name);
 static u8* ntfs_add_attr_data_res_usn_max(u8 *p);
@@ -479,29 +510,281 @@ static void ntfs_utf16_to_ascii(const u8 *src, u8 len_chars, char *dst);
 static int ntfs_index_entry_read(const u8 *e, FsEntry *out);
 static int ntfs_indx_fixup_and_parse(u8 *blk, u32 blk_size);
 static int ntfs_index_insert(u8 *mft_rec, u64 parent_ref, const char *name, u64 child_ref, int is_dir);
+/* INDEX_ROOT with prebuilt entry bytes (entries + end marker supplied) */
+static u8* ntfs_add_idx_root_ents(u8 *p, const char *name, u32 collation,
+                                  const u8 *ents, u32 ents_len);
+static int ntfs_format_extend_empty(u64 ntfs_time,
+                                    u64 extend_idx_lcn,
+                                    u32 extend_idx_clusters) {
+    u8 rec[1024];
+    u64 root_ref   = MAKE_MFT_REF(NTFS_MFT_ROOT);
+    u64 extend_ref = MAKE_MFT_REF(11);
+
+    /* Collation order: $ObjId < $Quota < $Reparse */
+    static const char *ext_names[3] = { "$ObjId", "$Quota", "$Reparse" };
+    /* Hidden + system + archive + metadata marker, as written by chkdsk */
+    static const u32 ext_attrs[3] = { 0x20000026, 0x20000026, 0x20000026 };
+
+    /* ---- Record 11: $Extend (directory with a resident $I30) ---- */
+    ntfs_format_init_record(rec, 11, NTFS_FL_IN_USE | NTFS_FL_IS_DIR);
+
+    u8 *p = rec + 0x38;
+    u16 attr_id = 0;
+    u8 *attr;
+
+    attr = p;
+    p = ntfs_add_attr_std_info(p, ntfs_time, 0x10000016);
+    wr16le(attr + 0x0E, attr_id++);
+
+    attr = p;
+    p = ntfs_add_attr_file_name(p, root_ref, "$Extend", ntfs_time,
+                                0x10000016, 0, 0, 0x03);
+    wr16le(attr + 0x0E, attr_id++);
+
+    {
+        u64 refs[3];
+        for (int i = 0; i < 3; i++) refs[i] = MAKE_MFT_REF(12 + (u32)i);
+        attr = p;
+        p = ntfs_add_idx_root_i30_entries(p, 3, ext_names, refs,
+                                          ext_attrs, extend_ref);
+        wr16le(attr + 0x0E, attr_id++);
+    }
+
+    wr32le(p, 0xFFFFFFFF);
+    wr16le(rec + 0x28, attr_id);
+    {
+        u32 used = ((u32)(p + 4 - rec) + 7u) & ~7u;
+        wr32le(rec + 0x18, used);
+    }
+    if (ntfs_write_mft_record(11, rec) != 0)
+        return -1;
+
+    /* ---- Records 12..14: $ObjId, $Quota, $Reparse ---- */
+    for (int i = 0; i < 3; i++) {
+        /* $Quota carries the quota tracking (0x04) + enforcement (0x08) bits */
+        u16 rec_flags = NTFS_FL_IN_USE;
+        if (i == 1) rec_flags |= 0x0004 | 0x0008;
+
+        ntfs_format_init_record(rec, 12 + (u32)i, rec_flags);
+
+        p = rec + 0x38;
+        attr_id = 0;
+
+        attr = p;
+        p = ntfs_add_attr_std_info(p, ntfs_time, ext_attrs[i]);
+        wr16le(attr + 0x0E, attr_id++);
+
+        attr = p;
+        p = ntfs_add_attr_file_name(p, extend_ref, ext_names[i], ntfs_time,
+                                    ext_attrs[i], 0, 0, 0x03);
+        wr16le(attr + 0x0E, attr_id++);
+
+        /* Empty unnamed $DATA: chkdsk inserts one if missing (run 6). */
+        attr = p;
+        p = ntfs_add_attr_data_res_empty(p, NULL);
+        wr16le(attr + 0x0E, attr_id++);
+
+        if (i == 0) {                            /* $ObjId: empty $O (GUIDs) */
+            attr = p;
+            p = ntfs_add_idx_root_named(p, "$O", 0x13);
+            wr16le(attr + 0x0E, attr_id++);
+        } else if (i == 1) {                     /* $Quota: populated $O + $Q */
+            u8 o_ents[40], q_ents[160];
+            memset(o_ents, 0, sizeof(o_ents));
+            memset(q_ents, 0, sizeof(q_ents));
+
+            /* $O entry: key = SID S-1-5-32-544, data = owner id 0x100 */
+            wr16le(o_ents + 0x00, 0x20);         /* data offset */
+            wr16le(o_ents + 0x02, 4);            /* data length */
+            wr16le(o_ents + 0x08, 40);           /* entry length */
+            wr16le(o_ents + 0x0A, 16);           /* key length */
+            memcpy(o_ents + 0x10, ntfs_sid_admins, 16);
+            wr32le(o_ents + 0x20, 0x100);        /* owner id */
+            wr32le(o_ents + 0x24, 0x20);         /* pad, as chkdsk writes it */
+
+            /* $Q entry 1: default quota, owner id 1, no SID */
+            u8 *e = q_ents;
+            wr16le(e + 0x00, 0x14); wr16le(e + 0x02, 48);
+            wr16le(e + 0x08, 72);   wr16le(e + 0x0A, 4);
+            wr32le(e + 0x10, 1);                 /* key: owner id 1 */
+            wr32le(e + 0x14, 0x00000002);        /* flags */
+            wr32le(e + 0x18, 1); wr32le(e + 0x1C, 0); wr32le(e + 0x20, 0);
+            wr64le(e + 0x24, ntfs_time);
+            memset(e + 0x2C, 0xFF, 20);          /* hard/soft/threshold = -1 */
+
+            /* $Q entry 2: Administrators, owner id 0x100, SID in data */
+            e = q_ents + 72;
+            wr16le(e + 0x00, 0x14); wr16le(e + 0x02, 64);
+            wr16le(e + 0x08, 88);   wr16le(e + 0x0A, 4);
+            wr32le(e + 0x10, 0x100);             /* key: owner id 0x100 */
+            wr32le(e + 0x14, 0x00000002);
+            wr32le(e + 0x18, 1); wr32le(e + 0x1C, 0); wr32le(e + 0x20, 0);
+            wr64le(e + 0x24, ntfs_time);
+            memset(e + 0x2C, 0xFF, 16);          /* -1 x16 */
+            memcpy(e + 0x44, ntfs_sid_admins, 16);
+
+            attr = p;
+            p = ntfs_add_idx_root_ents(p, "$O", 0x11, o_ents, sizeof(o_ents));
+            wr16le(attr + 0x0E, attr_id++);
+            attr = p;
+            p = ntfs_add_idx_root_ents(p, "$Q", 0x10, q_ents, sizeof(q_ents));
+            wr16le(attr + 0x0E, attr_id++);
+        } else {                                 /* $Reparse: empty $R */
+            attr = p;
+            p = ntfs_add_idx_root_named(p, "$R", 0x13);
+            wr16le(attr + 0x0E, attr_id++);
+        }
+
+        wr32le(p, 0xFFFFFFFF);
+        wr16le(rec + 0x28, attr_id);
+        {
+            u32 used = ((u32)(p + 4 - rec) + 7u) & ~7u;
+            wr32le(rec + 0x18, used);
+        }
+        if (ntfs_write_mft_record(12 + (u32)i, rec) != 0)
+            return -2;
+    }
+
+    /* Records 15 and 24..27 stay unused. */
+    ntfs_format_init_record(rec, 15, 0);
+    if (ntfs_write_mft_record(15, rec) != 0)
+        return -3;
+    for (u32 i = 24; i <= 27; i++) {
+        ntfs_format_init_record(rec, i, 0);
+        if (ntfs_write_mft_record(i, rec) != 0)
+            return -3;
+    }
+
+    /* $MFT $BITMAP: set bits 12..14, clear 15 and 24..27. */
+    if (ntfs_read_mft_record(0, rec) != 0)
+        return -4;
+
+    const u8 *bitmap_attr_ro = ntfs_find_attr(rec, NTFS_AT_BITMAP, 0);
+    if (!bitmap_attr_ro || (bitmap_attr_ro[8] & 1))
+        return -5;
+
+    u8 *bitmap_attr = (u8 *)bitmap_attr_ro;
+    u16 bitmap_value_off = rd16le(bitmap_attr + 0x14);
+    u16 bitmap_value_len = rd16le(bitmap_attr + 0x10);
+    u32 bitmap_attr_len  = rd32le(bitmap_attr + 0x04);
+
+    if (bitmap_value_off > bitmap_attr_len ||
+        bitmap_value_len > bitmap_attr_len - bitmap_value_off)
+        return -6;
+
+    u8 *mft_bitmap = bitmap_attr + bitmap_value_off;
+
+    for (u32 r = 12; r <= 14; r++)
+        mft_bitmap[r / 8] |= (u8)(1u << (r % 8));
+
+    {
+        const u32 unused_records[] = { 15, 24, 25, 26, 27 };
+        for (u32 i = 0; i < sizeof(unused_records) / sizeof(unused_records[0]); i++) {
+            u32 record_no = unused_records[i];
+            u32 byte = record_no / 8;
+            if (byte >= bitmap_value_len)
+                return -7;
+            mft_bitmap[byte] &= (u8)~(1u << (record_no % 8));
+        }
+    }
+
+    if (ntfs_write_mft_record(0, rec) != 0)
+        return -8;
+
+    /* Release the former $Extend INDEX_ALLOCATION clusters from $Bitmap. */
+    if (extend_idx_clusters != 0) {
+        u8 runs[16];
+        int run_len = ntfs_encode_run(runs, extend_idx_clusters,
+                                      (s64)extend_idx_lcn);
+        if (run_len <= 0)
+            return -9;
+        if (ntfs_free_clusters(runs) != 0)
+            return -10;
+    }
+
+    return 0;
+}
+static u16 rd16le(const u8 *p) { return (u16)p[0] | ((u16)p[1]<<8); }
+
+static u32 rd32le(const u8 *p) { return (u32)p[0] | ((u32)p[1]<<8) | ((u32)p[2]<<16) | ((u32)p[3]<<24); }
+static u32 rd32be(const u8 *p) { return ((u32)p[0]<<24) | ((u32)p[1]<<16) | ((u32)p[2]<<8) | p[3]; }
+static u64 rd64be(const u8 *p) { u64 v=0; int i; for(i=0;i<8;i++) v=(v<<8)|p[i]; return v; }
+static u64 rd64le(const u8 *p) { u64 v=0; int i; for(i=7;i>=0;i--) v=(v<<8)|p[i]; return v; }
+static void wr16le(u8 *p, u16 v) { p[0]=(u8)v; p[1]=(u8)(v>>8); }
+static void wr32le(u8 *p, u32 v) { p[0]=(u8)v; p[1]=(u8)(v>>8); p[2]=(u8)(v>>16); p[3]=(u8)(v>>24); }
+static void wr32be(u8 *p, u32 v) { p[0]=(u8)(v>>24); p[1]=(u8)(v>>16); p[2]=(u8)(v>>8); p[3]=(u8)v; }
+static void wr64be(u8 *p, u64 v) { int i; for(i=0;i<8;i++) p[i]=(u8)(v>>(56-8*i)); }
+static void wr16be(u8 *p, u16 v) { p[0]=(u8)(v>>8); p[1]=(u8)v; }
+static void wr64le(u8 *p, u64 v) { int i; for(i=0;i<8;i++) p[i]=(u8)(v>>(8*i)); }
+
 static void build_attrdef_fixed(u8 *buf) {
     memset(buf, 0, 2560);
-    write_attr_def(buf + 0*160, "$STANDARD_INFORMATION", 0x10, 0x40, 48, 72);
-    write_attr_def(buf + 1*160, "$ATTRIBUTE_LIST", 0x20, 0x80, 0, 0xFFFFFFFFFFFFFFFFULL);
-    write_attr_def(buf + 2*160, "$FILE_NAME", 0x30, 0x42, 68, 578);
-    write_attr_def(buf + 3*160, "$OBJECT_ID", 0x40, 0x40, 0, 256);
-    write_attr_def(buf + 4*160, "$SECURITY_DESCRIPTOR", 0x50, 0x80, 0, 0xFFFFFFFFFFFFFFFFULL);
-    write_attr_def(buf + 5*160, "$VOLUME_NAME", 0x60, 0x40, 2, 256);
-    write_attr_def(buf + 6*160, "$VOLUME_INFORMATION", 0x70, 0x40, 12, 12);
-    write_attr_def(buf + 7*160, "$DATA", 0x80, 0x00, 0, 0xFFFFFFFFFFFFFFFFULL); /* 0x00 = Resident or Non-resident */
-    write_attr_def(buf + 8*160, "$INDEX_ROOT", 0x90, 0x40, 0, 0xFFFFFFFFFFFFFFFFULL);
-    write_attr_def(buf + 9*160, "$INDEX_ALLOCATION", 0xA0, 0x80, 0, 0xFFFFFFFFFFFFFFFFULL);
-    write_attr_def(buf + 10*160, "$BITMAP", 0xB0, 0x80, 0, 0xFFFFFFFFFFFFFFFFULL);
-    write_attr_def(buf + 11*160, "$REPARSE_POINT", 0xC0, 0x80, 0, 16384);
-    write_attr_def(buf + 12*160, "$EA_INFORMATION", 0xD0, 0x40, 8, 8);
-    write_attr_def(buf + 13*160, "$EA", 0xE0, 0x00, 0, 65536); /* 0x00 = Resident or Non-resident */
-    write_attr_def(buf + 14*160, "$PROPERTY_SET", 0xF0, 0x80, 0, 0xFFFFFFFFFFFFFFFFULL);
-    write_attr_def(buf + 15*160, "$LOGGED_UTILITY_STREAM", 0x100, 0x80, 0, 65536);
+
+    write_attr_def(buf +  0 * 160, "$STANDARD_INFORMATION", 0x10, NTFS_ATTR_DEF_RESIDENT, 48, 96);
+    write_attr_def(buf +  1 * 160, "$ATTRIBUTE_LIST",        0x20, NTFS_ATTR_DEF_NONRES, 0, 0xFFFFFFFFFFFFFFFFULL);
+    write_attr_def(buf +  2 * 160, "$FILE_NAME",             0x30, NTFS_ATTR_DEF_RESIDENT | NTFS_ATTR_DEF_INDEXABLE, 68, 578);
+    write_attr_def(buf +  3 * 160, "$OBJECT_ID",             0x40, NTFS_ATTR_DEF_RESIDENT, 0, 256);
+    write_attr_def(buf +  4 * 160, "$SECURITY_DESCRIPTOR",   0x50, NTFS_ATTR_DEF_NONRES, 0, 0xFFFFFFFFFFFFFFFFULL);
+    write_attr_def(buf +  5 * 160, "$VOLUME_NAME",           0x60, NTFS_ATTR_DEF_RESIDENT, 2, 256);
+    write_attr_def(buf +  6 * 160, "$VOLUME_INFORMATION",    0x70, NTFS_ATTR_DEF_RESIDENT, 12, 12);
+    write_attr_def(buf +  7 * 160, "$DATA",                  0x80, 0, 0, 0xFFFFFFFFFFFFFFFFULL);
+    write_attr_def(buf +  8 * 160, "$INDEX_ROOT",            0x90, NTFS_ATTR_DEF_RESIDENT, 0, 0xFFFFFFFFFFFFFFFFULL);
+    write_attr_def(buf +  9 * 160, "$INDEX_ALLOCATION",     0xA0, NTFS_ATTR_DEF_NONRES, 0, 0xFFFFFFFFFFFFFFFFULL);
+    write_attr_def(buf + 10 * 160, "$BITMAP",                0xB0, NTFS_ATTR_DEF_NONRES, 0, 0xFFFFFFFFFFFFFFFFULL);
+    write_attr_def(buf + 11 * 160, "$REPARSE_POINT",        0xC0, NTFS_ATTR_DEF_NONRES, 0, 16384);
+    write_attr_def(buf + 12 * 160, "$EA_INFORMATION",       0xD0, NTFS_ATTR_DEF_RESIDENT, 8, 8);
+    write_attr_def(buf + 13 * 160, "$EA",                   0xE0, 0, 0, 65536);
+    write_attr_def(buf + 14 * 160, "$PROPERTY_SET",         0xF0, 0, 0, 0xFFFFFFFFFFFFFFFFULL);
+    write_attr_def(buf + 15 * 160, "$LOGGED_UTILITY_STREAM",0x100, NTFS_ATTR_DEF_NONRES, 0, 65536);
 }
+
 static void build_upcase_fixed(u8 *buf) {
     for (u32 i = 0; i < 65536; i++) {
         u16 c = (u16)i;
-        if (c >= 'a' && c <= 'z') c -= 32; 
+
+        /* Basic Latin (a-z -> A-Z) */
+        if (c >= 'a' && c <= 'z') {
+            c = (u16)(c - 32);
+        }
+        /* Latin-1 Supplement special mappings */
+        else if (c == 0x00B5) {
+            c = 0x039C; /* MICRO SIGN -> GREEK CAPITAL LETTER MU */
+        } else if (c == 0x00FF) {
+            c = 0x0178; /* LATIN SMALL LETTER Y WITH DIAERESIS -> CAPITAL Y WITH DIAERESIS */
+        } else if (c >= 0x00E0 && c <= 0x00FE && c != 0x00F7) {
+            c = (u16)(c - 32);
+        }
+        /* Latin Extended-A (0x0100..0x017F) */
+        else if (c == 0x0130) {
+            c = 0x0049; /* LATIN CAPITAL LETTER I WITH DOT ABOVE -> I */
+        } else if (c == 0x0131 || c == 0x0149) {
+            /* dotless i and precomposed n apostrophe remain unchanged */
+        } else if (c == 0x017F) {
+            c = 0x0053; /* LATIN SMALL LETTER LONG S -> S */
+        } else if (c >= 0x0100 && c <= 0x0177 && (c & 1) == 1) {
+            c = (u16)(c - 1);
+        }
+        /* Greek and Coptic */
+        else if (c == 0x03C2) {
+            c = 0x03A3; /* GREEK SMALL LETTER FINAL SIGMA -> CAPITAL SIGMA */
+        } else if (c >= 0x03B1 && c <= 0x03C9) {
+            c = (u16)(c - 32);
+        } else if (c == 0x03AC) {
+            c = 0x0386;
+        } else if (c >= 0x03AD && c <= 0x03AF) {
+            c = (u16)(c - 37);
+        } else if (c == 0x03CC) {
+            c = 0x038C;
+        } else if (c >= 0x03CD && c <= 0x03CE) {
+            c = (u16)(c - 63);
+        }
+        /* Cyrillic */
+        else if (c >= 0x0430 && c <= 0x044F) {
+            c = (u16)(c - 32);
+        } else if (c >= 0x0450 && c <= 0x045F) {
+            c = (u16)(c - 80);
+        }
+
         wr16le(buf + (i * 2), c);
     }
 }
@@ -1765,11 +2048,10 @@ static void cmd_backup_hybrid_cbak(HWND hwnd) {
     SetWindowTextA(g_hStatusBar, g_cancel_operation ? "Hybrid Backup (.cbak) Cancelled." : "Hybrid Backup (.cbak) and Metadata complete.");
 }
 
-/* ============================================================ NTFS FORMATTER */
 static int fs_format_ntfs_ex(int part_idx, int mark_dirty) {
     if (!g_vhd.isOpen || !g_vhd.parts[part_idx].used) return -1;
     u64 nsec = (u64)g_vhd.parts[part_idx].lba_count;
-    if (nsec < 20480) return -2; 
+    if (nsec < 20480) return -2;
 
     u32 part_lba = g_vhd.parts[part_idx].lba_begin;
     u32 spc = 8;
@@ -1777,14 +2059,14 @@ static int fs_format_ntfs_ex(int part_idx, int mark_dirty) {
     u64 tot_clusters = nsec / spc;
     if (tot_clusters < 100) return -2;
 
-    u32 mft_clusters = 64; 
+    u32 mft_clusters = 64;
     u64 mft_lcn = 4;
     u64 mft_mirr_lcn = mft_lcn + mft_clusters;
-    u32 mft_mirr_clusters = (4096 + clus_sz - 1) / clus_sz; 
+    u32 mft_mirr_clusters = (4096 + clus_sz - 1) / clus_sz;
 
     u64 logfile_lcn = mft_mirr_lcn + mft_mirr_clusters;
     u32 logfile_clusters = (2048 * 1024) / clus_sz;
-    if (logfile_clusters > tot_clusters / 8) logfile_clusters = (u32)(tot_clusters / 8);
+    if (logfile_clusters > tot_clusters / 4) logfile_clusters = (u32)(tot_clusters / 4);
     if (logfile_clusters < 32) logfile_clusters = 32;
     u64 logfile_bytes = (u64)logfile_clusters * clus_sz;
 
@@ -1796,7 +2078,7 @@ static int fs_format_ntfs_ex(int part_idx, int mark_dirty) {
     u32 attrdef_clusters = (2560 + clus_sz - 1) / clus_sz;
 
     u64 upcase_lcn = attrdef_lcn + attrdef_clusters;
-    u32 upcase_clusters = (131072 + clus_sz - 1) / clus_sz; 
+    u32 upcase_clusters = (131072 + clus_sz - 1) / clus_sz;
 
     u64 root_idx_lcn = upcase_lcn + upcase_clusters;
     u32 root_idx_clusters = (4096 + clus_sz - 1) / clus_sz;
@@ -1822,7 +2104,12 @@ static int fs_format_ntfs_ex(int part_idx, int mark_dirty) {
     wr64le(vbr + 0x28, nsec - 1);
     wr64le(vbr + 0x30, mft_lcn);
     wr64le(vbr + 0x38, mft_mirr_lcn);
-    vbr[0x40] = 0xF6; vbr[0x44] = 0xF4; 
+    vbr[0x40] = 0xF6;
+    /* 0x44: clusters per index record. The index block (4096) equals the
+       cluster size, so this must be the POSITIVE cluster count (1). The
+       negative log2 form (0xF4) is only valid when the index block is
+       SMALLER than a cluster; chkdsk validates this geometry. */
+    vbr[0x44] = (u8)(4096 / clus_sz);
     u64 serial = 0xA24C9E710F823B5DULL ^ (u64)time(NULL);
     wr64le(vbr + 0x48, serial);
     vbr[510] = 0x55; vbr[511] = 0xAA;
@@ -1832,7 +2119,7 @@ static int fs_format_ntfs_ex(int part_idx, int mark_dirty) {
 
     u8 z[512] = {0};
     for (u32 s = 1; s < 16; s++) write_sec(part_lba + s, z, 1);
-    
+
     u32 wipe_mft_c = (tot_clusters > 512) ? 512 : (u32)tot_clusters;
     for (u32 c = 0; c < wipe_mft_c; c++) {
         u32 sec = part_lba + (u32)(mft_lcn + c) * spc;
@@ -1865,19 +2152,18 @@ static int fs_format_ntfs_ex(int part_idx, int mark_dirty) {
     g_ntfs_mft_rec = 1024; g_ntfs_idx_bytes = 4096; g_ntfs_cur_dir = NTFS_MFT_ROOT;
     u64 ntfs_time = 116444736000000000ULL;
 
+    u16 rec_flags[28] = {0};
+    for (u32 r = 0; r <= 11; r++) {
+        u16 flags = NTFS_FL_IN_USE;
+        if (r == 5 || r == 11) flags |= NTFS_FL_IS_DIR;
+        if (r == 9) flags |= 0x08;
+        rec_flags[r] = flags;
+    }
+
     for (u32 r = 0; r <= 27; r++) {
-        if (r >= 16 && r <= 23) continue;
-        
         u8 rec[1024];
         memset(rec, 0, 1024);
-        
-        u16 flags = NTFS_FL_IN_USE; 
-        if (r == 5 || r == 11) flags |= NTFS_FL_IS_DIR; 
-        
-        /* FIX: Ensure the 0x04 flag is fully stripped out. Only 0x08 (View Index) belongs here. */
-        if (r == 9 || r == 24 || r == 25 || r == 26) flags |= 0x08; 
-        
-        ntfs_format_init_record(rec, r, flags); 
+        ntfs_format_init_record(rec, r, rec_flags[r]);
         ntfs_write_mft_record(r, rec);
     }
 
@@ -1886,9 +2172,9 @@ static int fs_format_ntfs_ex(int part_idx, int mark_dirty) {
 
     u64 parent_ref = MAKE_MFT_REF(5);
     u32 bytes_in_use;
-    
+
     const char *base_names[12] = {
-        "$MFT", "$MFTMirr", "$LogFile", "$Volume", "$AttrDef", ".", 
+        "$MFT", "$MFTMirr", "$LogFile", "$Volume", "$AttrDef", ".",
         "$Bitmap", "$Boot", "$BadClus", "$Secure", "$UpCase", "$Extend"
     };
 
@@ -1903,62 +2189,61 @@ static int fs_format_ntfs_ex(int part_idx, int mark_dirty) {
 
     #define APPEND_ATTR(func) do { u8 *_old = p; p = (func); wr16le(_old + 0x0E, attr_id++); } while(0)
 
-    for(int i=0; i<3; i++) {
+    for (int i = 0; i < 3; i++) {
         u8 rec[1024];
         ntfs_read_mft_record(i, rec);
         u8 *p = rec + 0x38; u16 attr_id = 0;
-        
+
         APPEND_ATTR(ntfs_add_attr_std_info(p, ntfs_time, 0x06));
         APPEND_ATTR(ntfs_add_attr_file_name(p, parent_ref, base_names[i], ntfs_time, 0x06, f_alloc[i], f_size[i], 0x03));
         u32 clu = (u32)(f_alloc[i] / clus_sz);
-        u64 lcn = (i==0) ? mft_lcn : (i==1 ? mft_mirr_lcn : logfile_lcn);
+        u64 lcn = (i == 0) ? mft_lcn : (i == 1 ? mft_mirr_lcn : logfile_lcn);
         APPEND_ATTR(ntfs_add_attr_data_nonres(p, clu, lcn, f_size[i]));
-        
+
         if (i == 0) {
-            u8 *start_p = p;
             u32 total_records = mft_clusters * (clus_sz / 1024);
             u32 bmp_bytes = (total_records + 7) / 8;
-            u32 attr_len = (24 + bmp_bytes + 7) & ~7; 
+            u32 attr_len = (24 + bmp_bytes + 7) & ~7;
             wr32le(p, 0xB0); wr32le(p + 4, attr_len);
-            p[8] = 0; p[9] = 0; 
+            p[8] = 0; p[9] = 0;
             wr16le(p + 0x0A, 0); wr16le(p + 0x0C, 0); wr16le(p + 0x0E, attr_id++);
             wr32le(p + 0x10, bmp_bytes); wr16le(p + 0x14, 24);
             p[0x16] = 0; p[0x17] = 0;
             memset(p + 24, 0, attr_len - 24);
-            
-            p[24] = 0xFF; p[25] = 0xFF; 
-            p[26] = 0x00; p[27] = 0x0F; 
+
+            for (u32 r = 0; r < 28; r++) {
+                if (rec_flags[r] & NTFS_FL_IN_USE) {
+                    p[24 + (r / 8)] |= (u8)(1u << (r % 8));
+                }
+            }
             p += attr_len;
         }
-        
-        wr32le(p, 0xFFFFFFFF); wr16le(rec + 0x28, attr_id); 
+
+        wr32le(p, 0xFFFFFFFF); wr16le(rec + 0x28, attr_id);
         bytes_in_use = (u32)(p + 4 - rec);
         wr32le(rec + 0x18, (bytes_in_use + 7) & ~7);
         ntfs_write_mft_record(i, rec);
     }
 
-    /* 3: $Volume */
     {
         u8 rec[1024];
         ntfs_read_mft_record(3, rec);
         u8 *p = rec + 0x38; u16 attr_id = 0;
         APPEND_ATTR(ntfs_add_attr_std_info(p, ntfs_time, 0x06));
         APPEND_ATTR(ntfs_add_attr_file_name(p, parent_ref, base_names[3], ntfs_time, 0x06, 0, 0, 0x03));
-        
-        u8 *start_p = p;
-        wr32le(p, NTFS_AT_VOLUME_NAME); wr32le(p + 4, 40); 
-        p[8] = 0; p[9] = 0; wr16le(p + 0x0A, 0); wr16le(p + 0x0C, 0); wr16le(p + 0x0E, attr_id++); 
+
+        wr32le(p, NTFS_AT_VOLUME_NAME); wr32le(p + 4, 40);
+        p[8] = 0; p[9] = 0; wr16le(p + 0x0A, 0); wr16le(p + 0x0C, 0); wr16le(p + 0x0E, attr_id++);
         wr32le(p + 0x10, 16); wr16le(p + 0x14, 0x18); p[0x16] = 0; p[0x17] = 0;
         memcpy(p + 0x18, "N\0T\0F\0S\0_\0V\0H\0D\0", 16); p += 40;
-        
-        start_p = p;
-        wr32le(p, 0x70); wr32le(p + 4, 40); 
-        p[8] = 0; p[9] = 0; wr16le(p + 0x0A, 0); wr16le(p + 0x0C, 0); wr16le(p + 0x0E, attr_id++); 
+
+        wr32le(p, 0x70); wr32le(p + 4, 40);
+        p[8] = 0; p[9] = 0; wr16le(p + 0x0A, 0); wr16le(p + 0x0C, 0); wr16le(p + 0x0E, attr_id++);
         wr32le(p + 0x10, 12); wr16le(p + 0x14, 0x18); p[0x16] = 0; p[0x17] = 0;
-        memset(p + 0x18, 0, 16); 
-        p[0x18 + 8] = 3; p[0x18 + 9] = 1; p[0x18 + 10] = mark_dirty ? NTFS_VOLUME_IS_DIRTY : 0; 
+        memset(p + 0x18, 0, 16);
+        p[0x18 + 8] = 3; p[0x18 + 9] = 1; p[0x18 + 10] = mark_dirty ? NTFS_VOLUME_IS_DIRTY : 0;
         p += 40;
-        
+
         APPEND_ATTR(ntfs_add_attr_data_res_empty(p, NULL));
         wr32le(p, 0xFFFFFFFF); wr16le(rec + 0x28, attr_id);
         bytes_in_use = (u32)(p + 4 - rec);
@@ -1966,7 +2251,6 @@ static int fs_format_ntfs_ex(int part_idx, int mark_dirty) {
         ntfs_write_mft_record(3, rec);
     }
 
-    /* 4: $AttrDef */
     {
         u8 rec[1024];
         ntfs_read_mft_record(4, rec);
@@ -1980,26 +2264,24 @@ static int fs_format_ntfs_ex(int part_idx, int mark_dirty) {
         ntfs_write_mft_record(4, rec);
     }
 
-    /* 5: Root Directory (.) */
     {
         u8 rec[1024];
         ntfs_read_mft_record(5, rec);
         u8 *p = rec + 0x38; u16 attr_id = 0;
-        
+
         APPEND_ATTR(ntfs_add_attr_std_info(p, ntfs_time, 0x16));
         APPEND_ATTR(ntfs_add_attr_file_name(p, parent_ref, base_names[5], ntfs_time, 0x10000016, 0, 0, 0x03));
-        
+
         APPEND_ATTR(ntfs_add_idx_root_i30(p, 1));
         APPEND_ATTR(ntfs_add_idx_alloc_i30(p, root_idx_clusters, root_idx_lcn, 4096));
         APPEND_ATTR(ntfs_add_idx_bitmap_i30(p, 8));
-        
+
         wr32le(p, 0xFFFFFFFF); wr16le(rec + 0x28, attr_id);
         bytes_in_use = (u32)(p + 4 - rec);
         wr32le(rec + 0x18, (bytes_in_use + 7) & ~7);
         ntfs_write_mft_record(5, rec);
     }
 
-    /* 6: $Bitmap */
     {
         u8 rec[1024];
         ntfs_read_mft_record(6, rec);
@@ -2013,21 +2295,19 @@ static int fs_format_ntfs_ex(int part_idx, int mark_dirty) {
         ntfs_write_mft_record(6, rec);
     }
 
-    /* 7: $Boot */
     {
         u8 rec[1024];
         ntfs_read_mft_record(7, rec);
         u8 *p = rec + 0x38; u16 attr_id = 0;
         APPEND_ATTR(ntfs_add_attr_std_info(p, ntfs_time, 0x06));
         APPEND_ATTR(ntfs_add_attr_file_name(p, parent_ref, base_names[7], ntfs_time, 0x06, f_alloc[7], f_size[7], 0x03));
-        APPEND_ATTR(ntfs_add_attr_data_nonres(p, boot_clusters, 0, f_size[7])); 
+        APPEND_ATTR(ntfs_add_attr_data_nonres(p, boot_clusters, 0, f_size[7]));
         wr32le(p, 0xFFFFFFFF); wr16le(rec + 0x28, attr_id);
         bytes_in_use = (u32)(p + 4 - rec);
         wr32le(rec + 0x18, (bytes_in_use + 7) & ~7);
         ntfs_write_mft_record(7, rec);
     }
 
-    /* 8: $BadClus */
     {
         u8 rec[1024];
         ntfs_read_mft_record(8, rec);
@@ -2036,12 +2316,11 @@ static int fs_format_ntfs_ex(int part_idx, int mark_dirty) {
         APPEND_ATTR(ntfs_add_attr_file_name(p, parent_ref, base_names[8], ntfs_time, 0x06, 0, 0, 0x03));
         APPEND_ATTR(ntfs_add_attr_data_res_empty(p, NULL));
 
-        u8 *start_p = p;
         wr32le(p, 0x80); wr32le(p + 4, 32); p[8] = 0; p[9] = 4;
         wr16le(p + 0x0A, 24); wr16le(p + 0x0C, 0); wr16le(p + 0x0E, attr_id++);
         wr32le(p + 0x10, 0); wr16le(p + 0x14, 32); p[0x16] = 0; p[0x17] = 0;
         const char *bad_name = "$Bad";
-        for (int i=0; i<4; i++) { p[24 + i*2] = bad_name[i]; p[24 + i*2 + 1] = 0; }
+        for (int i = 0; i < 4; i++) { p[24 + i * 2] = bad_name[i]; p[24 + i * 2 + 1] = 0; }
         p += 32;
 
         wr32le(p, 0xFFFFFFFF); wr16le(rec + 0x28, attr_id);
@@ -2050,21 +2329,19 @@ static int fs_format_ntfs_ex(int part_idx, int mark_dirty) {
         ntfs_write_mft_record(8, rec);
     }
 
-    /* 9: $Secure */
     {
         u8 rec[1024];
         ntfs_read_mft_record(9, rec);
         u8 *p = rec + 0x38; u16 attr_id = 0;
-        
+
         APPEND_ATTR(ntfs_add_attr_std_info(p, ntfs_time, 0x06));
-        /* FIX: $Secure is universally treated as a View Index file in Windows */
         APPEND_ATTR(ntfs_add_attr_file_name(p, parent_ref, base_names[9], ntfs_time, 0x20000006, 0, 0, 0x03));
-        
-        APPEND_ATTR(ntfs_add_attr_data_res_empty(p, NULL));   
-        APPEND_ATTR(ntfs_add_attr_data_res_empty(p, "$SDS")); 
-        
-        APPEND_ATTR(ntfs_add_idx_root_named(p, "$SDH", 0x12)); 
-        APPEND_ATTR(ntfs_add_idx_root_named(p, "$SII", 0x10)); 
+
+        APPEND_ATTR(ntfs_add_attr_data_res_empty(p, NULL));
+        APPEND_ATTR(ntfs_add_attr_data_res_empty(p, "$SDS"));
+
+        APPEND_ATTR(ntfs_add_idx_root_named(p, "$SDH", 0x12));
+        APPEND_ATTR(ntfs_add_idx_root_named(p, "$SII", 0x10));
 
         wr32le(p, 0xFFFFFFFF); wr16le(rec + 0x28, attr_id);
         bytes_in_use = (u32)(p + 4 - rec);
@@ -2072,7 +2349,6 @@ static int fs_format_ntfs_ex(int part_idx, int mark_dirty) {
         ntfs_write_mft_record(9, rec);
     }
 
-    /* 10: $UpCase */
     {
         u8 rec[1024];
         ntfs_read_mft_record(10, rec);
@@ -2086,94 +2362,15 @@ static int fs_format_ntfs_ex(int part_idx, int mark_dirty) {
         ntfs_write_mft_record(10, rec);
     }
 
-    /* 11: $Extend */
-    {
-        u8 rec[1024];
-        ntfs_read_mft_record(11, rec);
-        u8 *p = rec + 0x38; u16 attr_id = 0;
-        APPEND_ATTR(ntfs_add_attr_std_info(p, ntfs_time, 0x16));
-        APPEND_ATTR(ntfs_add_attr_file_name(p, parent_ref, base_names[11], ntfs_time, 0x10000016, 0, 0, 0x03));
-        
-        APPEND_ATTR(ntfs_add_idx_root_i30(p, 1)); 
-        APPEND_ATTR(ntfs_add_idx_alloc_i30(p, extend_idx_clusters, extend_idx_lcn, 4096));
-        APPEND_ATTR(ntfs_add_idx_bitmap_i30(p, 8));
-
-        wr32le(p, 0xFFFFFFFF); wr16le(rec + 0x28, attr_id);
-        bytes_in_use = (u32)(p + 4 - rec);
-        wr32le(rec + 0x18, (bytes_in_use + 7) & ~7);
-        ntfs_write_mft_record(11, rec);
-    }
-
-    /* 12-15: System Reservoirs */
-    for (u32 r = 12; r <= 15; r++) {
-        u8 rec[1024];
-        ntfs_read_mft_record(r, rec);
-        u8 *p = rec + 0x38; 
-        u16 attr_id = 0;
-        
-        APPEND_ATTR(ntfs_add_attr_std_info(p, ntfs_time, 0x06));
-        APPEND_ATTR(ntfs_add_attr_data_res_empty(p, NULL)); 
-        
-        wr32le(p, 0xFFFFFFFF); 
-        wr16le(rec + 0x28, attr_id); 
-        bytes_in_use = (u32)(p + 4 - rec);
-        wr32le(rec + 0x18, (bytes_in_use + 7) & ~7);
-        ntfs_write_mft_record(r, rec);
-    }
-
-    /* FIX: MFT 24-27 ($ObjId, $Quota, $Reparse, $UsnJrnl) */
-    const char *ext_names[4] = { "$ObjId", "$Quota", "$Reparse", "$UsnJrnl" };
-    u64 ext_parent = MAKE_MFT_REF(11);
-    
-    for (u32 i = 0; i < 4; i++) {
-        u32 r = 24 + i;
-        u8 rec[1024];
-        ntfs_read_mft_record(r, rec);
-        u8 *p = rec + 0x38; 
-        u16 attr_id = 0;
-        
-        u32 fn_attrs = (i == 3) ? 0x0206 : 0x20000006; 
-        
-        /* FIX: Ensure standard_information absolutely DOES NOT contain the 0x20000000 view flag. */
-        u32 std_attrs = (i == 3) ? 0x0206 : 0x06; 
-        
-        APPEND_ATTR(ntfs_add_attr_std_info(p, ntfs_time, std_attrs));
-        APPEND_ATTR(ntfs_add_attr_file_name(p, ext_parent, ext_names[i], ntfs_time, fn_attrs, 0, 0, 0x03));
-        
-        /* 24, 25, 26 have empty unnamed data streams */
-        if (i < 3) {
-            APPEND_ATTR(ntfs_add_attr_data_res_empty(p, NULL));
-        }
-        
-        if (i == 0) {
-            APPEND_ATTR(ntfs_add_idx_root_named(p, "$O", 0x13)); 
-        } else if (i == 1) {
-            APPEND_ATTR(ntfs_add_idx_root_named(p, "$O", 0x11)); 
-            APPEND_ATTR(ntfs_add_idx_root_named(p, "$Q", 0x10));
-        } else if (i == 2) {
-            APPEND_ATTR(ntfs_add_idx_root_named(p, "$R", 0x13));
-        } else if (i == 3) {
-            /* FIX: Pass only $Max for $UsnJrnl. Let CHKDSK generate the complex sparse $J data stream automatically to avoid structural rejections */
-            APPEND_ATTR(ntfs_add_attr_data_res_usn_max(p));
-        }
-        
-        wr32le(p, 0xFFFFFFFF); 
-        wr16le(rec + 0x28, attr_id); 
-        bytes_in_use = (u32)(p + 4 - rec);
-        wr32le(rec + 0x18, (bytes_in_use + 7) & ~7);
-        ntfs_write_mft_record(r, rec);
-    }
-    
     #undef APPEND_ATTR
 
-    int root_order[] = {4, 8, 6, 7, 11, 2, 0, 1, 9, 10, 3, 5}; 
-    for(int i = 0; i < 12; i++) {
+    int root_order[] = {4, 8, 6, 7, 11, 2, 0, 1, 9, 10, 3, 5};
+    for (int i = 0; i < 12; i++) {
         int idx = root_order[i];
-        
-        u32 attrs = 0x06; 
-        if (idx == 11) attrs = 0x10000016; 
-        else if (idx == 9) attrs = 0x20000006; /* FIX: Mirrored the 0x20 View Index flag for $Secure to avoid potential issues */
-        else if (idx == 5) attrs = 0x10000016; 
+
+        u32 attrs = 0x06;
+        if (idx == 11 || idx == 5) attrs = 0x10000016;
+        else if (idx == 9) attrs = 0x20000006;
 
         append_indx_entry(root_indx_buf, parent_ref, base_names[idx], MAKE_MFT_REF(idx), attrs, 0x03, f_alloc[idx], f_size[idx]);
     }
@@ -2182,23 +2379,10 @@ static int fs_format_ntfs_ex(int part_idx, int mark_dirty) {
     write_sec(part_lba + (u32)root_idx_lcn * spc, root_indx_buf, 4096 / 512);
     free(root_indx_buf);
 
-    u8 *ext_indx_buf = (u8*)calloc(1, 4096);
-    init_indx_block(ext_indx_buf, 0);
-
-    u64 ext_mfts[4] = { 24, 25, 26, 27 };
-    for(int i = 0; i < 4; i++) {
-        u32 fn_attrs = (i == 3) ? 0x0206 : 0x20000006;
-        append_indx_entry(ext_indx_buf, ext_parent, ext_names[i], MAKE_MFT_REF(ext_mfts[i]), fn_attrs, 0x03, 0, 0);
-    }
-
-    apply_usa_fixup(ext_indx_buf);
-    write_sec(part_lba + (u32)extend_idx_lcn * spc, ext_indx_buf, 4096 / 512);
-    free(ext_indx_buf);
-
     u32 bsize = bitmap_clusters * clus_sz;
     u8 *bmp = (u8*)calloc(1, bsize);
     if (bmp) {
-        #define MARK_RUN(lcn, count) for(u32 _i=0; _i<(count); _i++) bmp[((lcn) + _i) / 8] |= (1 << (((lcn) + _i) % 8))
+        #define MARK_RUN(lcn, count) for (u32 _i = 0; _i < (count); _i++) bmp[((lcn) + _i) / 8] |= (1u << (((lcn) + _i) % 8))
         MARK_RUN(0, boot_clusters);
         MARK_RUN(mft_lcn, mft_clusters);
         MARK_RUN(mft_mirr_lcn, mft_mirr_clusters);
@@ -2207,20 +2391,27 @@ static int fs_format_ntfs_ex(int part_idx, int mark_dirty) {
         MARK_RUN(attrdef_lcn, attrdef_clusters);
         MARK_RUN(upcase_lcn, upcase_clusters);
         MARK_RUN(root_idx_lcn, root_idx_clusters);
-        MARK_RUN(extend_idx_lcn, extend_idx_clusters); 
-        
+        MARK_RUN(extend_idx_lcn, extend_idx_clusters);
+        MARK_RUN((u32)((nsec - 1) / spc), 1);
         for (u64 c = tot_clusters; c < (u64)bsize * 8; c++) {
-            bmp[c / 8] |= (1 << (c % 8));
+            bmp[c / 8] |= (1u << (c % 8));
         }
-        
+        #undef MARK_RUN
+
         for (u32 s = 0; s < bitmap_clusters * spc; s++) {
             write_sec(part_lba + (u32)bitmap_lcn * spc + s, bmp + s * 512, 1);
         }
         free(bmp);
     }
 
+    if (ntfs_format_extend_empty(ntfs_time, extend_idx_lcn, extend_idx_clusters) != 0) {
+        ShowProgress(FALSE);
+        return -4;
+    }
+
     g_vhd.parts[part_idx].type = 0x07; update_mbr_in_ram();
-    ShowProgress(FALSE); return 0;
+    ShowProgress(FALSE);
+    return 0;
 }
 
 static int fs_format_ntfs(int part_idx) {
@@ -2590,24 +2781,43 @@ static void navigate_local(HWND hwnd, int item) {
     }
 }
 
-static u8* ntfs_add_attr_file_name(u8 *p, u64 parent_ref, const char *name, u64 ntfs_time, u32 flags, u64 alloc_sz, u64 data_sz, u8 namespace) {
-    int name_len = 0; while (name[name_len]) name_len++;
-    u32 content_len = 66 + (name_len * 2);
-    u32 attr_len = (24 + content_len + 7) & ~7; 
+static u8* ntfs_add_attr_file_name(u8 *p, u64 parent_ref, const char *name,
+                                   u64 ntfs_time, u32 flags, u64 alloc_sz,
+                                   u64 data_sz, u8 name_space) {
+    u32 name_len = (u32)strlen(name);
+    if (name_len > 255) name_len = 255;
 
-    wr32le(p + 0, 0x30); wr32le(p + 4, attr_len); p[8] = 0; p[9] = 0;                             
-    wr16le(p + 0x0A, 24); wr16le(p + 0x0C, 0); wr16le(p + 0x0E, 0);                  
-    wr32le(p + 0x10, content_len); wr16le(p + 0x14, 24); p[0x16] = 1; p[0x17] = 0;                          
+    const u32 value_off = 0x18;
+    const u32 value_len = 66 + name_len * 2;
+    const u32 total = (value_off + value_len + 7) & ~7u;
 
-    wr64le(p + 24, parent_ref); wr64le(p + 32, ntfs_time); wr64le(p + 40, ntfs_time);            
-    wr64le(p + 48, ntfs_time); wr64le(p + 56, ntfs_time);            
-    wr64le(p + 64, alloc_sz); wr64le(p + 72, data_sz);              
-    wr32le(p + 80, flags); wr32le(p + 84, 0);                    
-    p[88] = (u8)name_len; p[89] = namespace; 
+    memset(p, 0, total);
+    wr32le(p + 0x00, NTFS_AT_FILE_NAME);
+    wr32le(p + 0x04, total);
+    p[0x08] = 0;
+    p[0x09] = 0;
+    wr16le(p + 0x0A, 0);             /* No attribute name */
+    wr16le(p + 0x0C, 0);
+    wr16le(p + 0x10, value_len);
+    wr16le(p + 0x14, value_off);
+    p[0x16] = 1;                     /* Indexed resident value */
 
-    for (int i = 0; i < name_len; i++) wr16le(p + 90 + (i * 2), (unsigned char)name[i]);
-    memset(p + 90 + (name_len * 2), 0, attr_len - (90 + (name_len * 2)));
-    return p + attr_len;
+    wr64le(p + value_off + 0x00, parent_ref);
+    wr64le(p + value_off + 0x08, ntfs_time);
+    wr64le(p + value_off + 0x10, ntfs_time);
+    wr64le(p + value_off + 0x18, ntfs_time);
+    wr64le(p + value_off + 0x20, ntfs_time);
+    wr64le(p + value_off + 0x28, alloc_sz);
+    wr64le(p + value_off + 0x30, data_sz);
+    wr32le(p + value_off + 0x38, flags);
+    wr32le(p + value_off + 0x3C, 0);
+    p[value_off + 0x40] = (u8)name_len;
+    p[value_off + 0x41] = name_space;
+
+    for (u32 i = 0; i < name_len; i++)
+        wr16le(p + value_off + 0x42 + i * 2, (u8)name[i]);
+
+    return p + total;
 }
 
 static int ntfs_is_dirty(void) {
@@ -2951,46 +3161,166 @@ static int ntfs_defrag_file(u64 mft_ref, u8 *bitmap, u32 tot_clusters, int *move
     (*moved)++;
     return 0;
 }
-static u8* ntfs_add_idx_root_i30(u8 *p, int is_large) {
-    u32 entry_len = is_large ? 24 : 16;
-    u32 content_len = 32 + entry_len; 
-    u32 attr_len = (32 + content_len + 7) & ~7; 
-    
-    wr32le(p + 0, 0x90);          
-    wr32le(p + 4, attr_len);            
-    p[8] = 0; p[9] = 4;                                     
-    wr16le(p + 0x0A, 24);         
-    wr16le(p + 0x0C, 0);          
-    wr16le(p + 0x0E, 0); 
-    wr32le(p + 0x10, content_len);         
-    wr16le(p + 0x14, 32);         
-    p[0x16] = 0; p[0x17] = 0;     
-    
-    p[24] = '$'; p[25] = 0; p[26] = 'I'; p[27] = 0; 
-    p[28] = '3'; p[29] = 0; p[30] = '0'; p[31] = 0;
-    
-    u8 *b = p + 32;
-    wr32le(b + 0x00, 0x30);         
-    wr32le(b + 0x04, 0x01);         
-    wr32le(b + 0x08, 4096);         
-    b[0x0C] = 1; b[0x0D] = 0; b[0x0E] = 0; b[0x0F] = 0; 
-    
-    wr32le(b + 0x10, 16);            
-    wr32le(b + 0x14, 16 + entry_len);            
-    wr32le(b + 0x18, 16 + entry_len);            
-    wr32le(b + 0x1C, is_large ? 1 : 0);            
-    
-    u8 *e = b + 0x20;
-    wr64le(e + 0x00, 0);            
-    wr16le(e + 0x08, entry_len);            
-    wr16le(e + 0x0A, 0);            
-    wr16le(e + 0x0C, is_large ? 0x03 : 0x02);          
-    wr16le(e + 0x0E, 0);            
-    if (is_large) wr64le(e + 0x10, 0);
-    
-    memset(p + 32 + content_len, 0, attr_len - (32 + content_len));
-    return p + attr_len;
+/* INDEX_ROOT with prebuilt entry bytes (entries + end marker supplied) */
+static u8* ntfs_add_idx_root_ents(u8 *p, const char *name, u32 collation,
+                                  const u8 *ents, u32 ents_len) {
+    u32 name_len = (u32)strlen(name);
+    u32 attr_hdr_len = (0x18 + name_len * 2 + 7) & ~7u;
+    u32 value_len = 32 + ents_len + 16;          /* IR hdr + idx hdr + entries + end */
+    u32 total = attr_hdr_len + value_len;
+
+    memset(p, 0, total);
+    wr32le(p + 0x00, 0x90);
+    wr32le(p + 0x04, total);
+    p[0x08] = 0;
+    p[0x09] = (u8)name_len;
+    wr16le(p + 0x0A, 0x18);
+    wr32le(p + 0x10, value_len);
+    wr16le(p + 0x14, (u16)attr_hdr_len);
+    for (u32 i = 0; i < name_len; i++) wr16le(p + 0x18 + i * 2, (u8)name[i]);
+
+    u8 *b = p + attr_hdr_len;
+    wr32le(b + 0x00, 0x00);              /* indexed attr type */
+    wr32le(b + 0x04, collation);
+    wr32le(b + 0x08, 4096);
+    b[0x0C] = 1;
+    wr32le(b + 0x10, 16);                /* entries offset */
+    wr32le(b + 0x14, 16 + ents_len + 16);/* used */
+    wr32le(b + 0x18, 16 + ents_len + 16);/* alloc */
+    /* flags = 0 (small index) */
+
+    memcpy(b + 0x20, ents, ents_len);
+    u8 *e = b + 0x20 + ents_len;         /* end entry */
+    wr16le(e + 0x08, 16);
+    wr16le(e + 0x0C, 0x02);
+    return p + total;
 }
+
+static u8* ntfs_add_idx_root_i30(u8 *p, int is_large) {
+    const u32 entry_len = is_large ? 24 : 16;
+    const u32 name_off = 0x18;
+    const u32 value_off = 0x20; /* Attribute header + UTF-16 "$I30" name */
+    const u32 value_len = 32 + entry_len;
+    const u32 total = (value_off + value_len + 7) & ~7u;
+
+    memset(p, 0, total);
+
+    wr32le(p + 0x00, NTFS_AT_INDEX_ROOT);
+    wr32le(p + 0x04, total);
+    p[0x08] = 0;                  /* Resident */
+    p[0x09] = 4;                  /* "$I30" name length */
+    wr16le(p + 0x0A, name_off);
+    wr16le(p + 0x0C, 0);
+    wr16le(p + 0x10, (u16)value_len);
+    wr16le(p + 0x14, value_off);
+    p[0x16] = 0;
+
+    wr16le(p + name_off + 0, '$');
+    wr16le(p + name_off + 2, 'I');
+    wr16le(p + name_off + 4, '3');
+    wr16le(p + name_off + 6, '0');
+
+    u8 *root = p + value_off;
+    wr32le(root + 0x00, NTFS_AT_FILE_NAME);
+    wr32le(root + 0x04, 1);               /* COLLATION_FILE_NAME */
+    wr32le(root + 0x08, g_ntfs_idx_bytes);
+    root[0x0C] = (u8)(g_ntfs_idx_bytes / g_ntfs_clus_size);
+
+    u8 *hdr = root + 0x10;
+    wr32le(hdr + 0x00, 16);               /* Entries offset */
+    wr32le(hdr + 0x04, 16 + entry_len);   /* Used size */
+    wr32le(hdr + 0x08, 16 + entry_len);   /* Allocated size */
+    hdr[0x0C] = is_large ? 1 : 0;
+
+    u8 *end = root + 0x20;
+    wr64le(end + 0x00, 0);
+    wr16le(end + 0x08, (u16)entry_len);
+    wr16le(end + 0x0A, 0);
+    wr16le(end + 0x0C, is_large ? 0x03 : 0x02);
+    if (is_large)
+        wr64le(end + 0x10, 0);
+
+    return p + total;
+}
+
+/*
+ * Small $INDEX_ROOT for "$I30" with the given entries stored inline (index
+ * fits entirely in the MFT record: no $INDEX_ALLOCATION / $BITMAP needed,
+ * exactly how Windows formats $Extend). Entries must be passed pre-sorted.
+ */
+static u8* ntfs_add_idx_root_i30_entries(u8 *p, int count, const char **names, const u64 *refs, const u32 *attrs, u64 parent_ref) {
+    u32 ents = 16; /* end entry */
+    for (int i = 0; i < count; i++) {
+        u32 nl = 0; while (names[i][nl]) nl++;
+        ents += (16 + 66 + nl * 2 + 7) & ~7u;
+    }
+
+    const u32 value_off = 0x20;
+    const u32 value_len = 32 + ents;
+    const u32 total = (value_off + value_len + 7) & ~7u;
+
+    memset(p, 0, total);
+    wr32le(p + 0x00, 0x90); /* NTFS_AT_INDEX_ROOT */
+    wr32le(p + 0x04, total);
+    p[0x08] = 0;            /* resident */
+    p[0x09] = 4;            /* "$I30" name length */
+    wr16le(p + 0x0A, 0x18);
+    wr16le(p + 0x0C, 0);
+    wr16le(p + 0x0E, 0);    /* instance set by caller */
+    wr32le(p + 0x10, value_len);
+    wr16le(p + 0x14, (u16)value_off);
+
+    wr16le(p + 0x18, '$');
+    wr16le(p + 0x1A, 'I');
+    wr16le(p + 0x1C, '3');
+    wr16le(p + 0x1E, '0');
+
+    u8 *root = p + value_off;
+    wr32le(root + 0x00, 0x30);          /* $FILE_NAME collation */
+    wr32le(root + 0x04, 1);             /* COLLATION_FILE_NAME */
+    wr32le(root + 0x08, g_ntfs_idx_bytes);
+    root[0x0C] = (u8)(g_ntfs_idx_bytes / g_ntfs_clus_size);
+
+    u8 *hdr = root + 0x10;
+    wr32le(hdr + 0x00, 16);             /* entries offset */
+    wr32le(hdr + 0x04, 16 + ents);      /* used size */
+    wr32le(hdr + 0x08, 16 + ents);      /* allocated size */
+    hdr[0x0C] = 0;                      /* small index */
+
+    u64 ntfs_time = 116444736000000000ULL;
+    u8 *e = hdr + 16;
+    for (int i = 0; i < count; i++) {
+        u32 nl = 0; while (names[i][nl]) nl++;
+        u32 fn_len = 66 + nl * 2;
+        u32 el = (16 + fn_len + 7) & ~7u;
+
+        wr64le(e + 0x00, refs[i]);
+        wr16le(e + 0x08, (u16)el);
+        wr16le(e + 0x0A, (u16)fn_len);
+        wr16le(e + 0x0C, 0);            /* leaf entry */
+
+        u8 *fn = e + 16;
+        wr64le(fn + 0x00, parent_ref);
+        for (int t = 0; t < 4; t++) wr64le(fn + 0x08 + t * 8, ntfs_time);
+        wr64le(fn + 0x28, 0);
+        wr64le(fn + 0x30, 0);
+        wr32le(fn + 0x38, attrs[i]);
+        fn[0x40] = (u8)nl;
+        fn[0x41] = 0x03;                /* WIN32 + DOS namespace */
+        for (u32 k = 0; k < nl; k++) wr16le(fn + 0x42 + k * 2, (unsigned char)names[i][k]);
+
+        e += el;
+    }
+
+    /* end entry */
+    wr64le(e + 0x00, 0);
+    wr16le(e + 0x08, 16);
+    wr16le(e + 0x0A, 0);
+    wr16le(e + 0x0C, 0x02);
+
+    return p + total;
+}
+
 static u8* ntfs_add_idx_alloc_i30(u8 *p, u32 clusters, u64 lcn, u64 bytes) {
     u8 run[16];
     int rlen = ntfs_encode_run(run, clusters, lcn);
@@ -3023,25 +3353,39 @@ static u8* ntfs_add_idx_alloc_i30(u8 *p, u32 clusters, u64 lcn, u64 bytes) {
     
     return p + attr_len;
 }
-static u8* ntfs_add_idx_bitmap_i30(u8 *p, u64 bytes) {
-    u32 attr_len = (32 + bytes + 7) & ~7; 
-    wr32le(p + 0, 0xB0);          
-    wr32le(p + 4, attr_len);      
-    p[8] = 0; p[9] = 4;                                     
-    wr16le(p + 0x0A, 24);         
-    wr16le(p + 0x0C, 0);          
-    wr16le(p + 0x0E, 0);          
-    wr32le(p + 0x10, (u32)bytes);       
-    wr16le(p + 0x14, 32);         
-    p[0x16] = 0; p[0x17] = 0;     
-    
-    p[24] = '$'; p[25] = 0; p[26] = 'I'; p[27] = 0; 
-    p[28] = '3'; p[29] = 0; p[30] = '0'; p[31] = 0;
-    
-    memset(p + 32, 0, attr_len - 32);
-    p[32] = 0x01; 
-    return p + attr_len;
+static u8* ntfs_add_idx_bitmap_i30(u8 *p, u64 index_count_bits) {
+    if (index_count_bits == 0) index_count_bits = 1;
+
+    const u32 name_off = 0x18;
+    const u32 name_len = 4;
+    const u32 name_bytes = name_len * 2;
+    const u32 value_off = (name_off + name_bytes + 7) & ~7u;
+    u64 value_len64 = (index_count_bits + 7) / 8;
+    if (value_len64 < 8) value_len64 = 8;
+    if (value_len64 > 0xFFFF) return p;
+
+    const u32 value_len = (u32)value_len64;
+    const u32 total = (value_off + value_len + 7) & ~7u;
+
+    memset(p, 0, total);
+    wr32le(p + 0x00, NTFS_AT_BITMAP);
+    wr32le(p + 0x04, total);
+    p[0x08] = 0;
+    p[0x09] = (u8)name_len;
+    wr16le(p + 0x0A, (u16)name_off);
+    wr16le(p + 0x0C, 0);
+    wr16le(p + 0x10, (u16)value_len);
+    wr16le(p + 0x14, (u16)value_off);
+
+    wr16le(p + name_off + 0, '$');
+    wr16le(p + name_off + 2, 'I');
+    wr16le(p + name_off + 4, '3');
+    wr16le(p + name_off + 6, '0');
+
+    p[value_off] = 0x01;
+    return p + total;
 }
+
 static int ntfs_index_remove(u64 parent_ref, u64 child_ref) {
     u8 rec[8192];
     if (ntfs_read_mft_record(parent_ref, rec) != 0) return -1;
@@ -3221,17 +3565,23 @@ static int ntfs_get_volume_flags(u16 *out_flags) {
 }
 
 static u8* ntfs_add_attr_volume_info(u8 *p, u8 maj, u8 min, u16 flags) {
-    u32 total = 0x28; /* (0x18 + 12 + 7) & ~7u -> 8-byte aligned */
-    wr32le(p + 0, NTFS_AT_VOLUME_INFO);
-    wr32le(p + 4, total);
-    p[8] = 0; p[9] = 0;
-    wr16le(p + 0x10, 12);  /* Value length */
-    wr16le(p + 0x14, 0x18);/* Value offset */
-    memset(p + 0x18, 0, 12);
-    p[0x18 + 8] = maj;
-    p[0x18 + 9] = min;
-    wr16le(p + 0x18 + 10, flags);
-    memset(p + 0x18 + 12, 0, total - (0x18 + 12));
+    const u32 value_off = 0x18;
+    const u32 value_len = 12;
+    const u32 total = 0x28;
+
+    memset(p, 0, total);
+    wr32le(p + 0x00, NTFS_AT_VOLUME_INFO);
+    wr32le(p + 0x04, total);
+    p[0x08] = 0;
+    p[0x09] = 0;
+    wr16le(p + 0x0A, 0);
+    wr16le(p + 0x0C, 0);
+    wr16le(p + 0x10, value_len);
+    wr16le(p + 0x14, value_off);
+    p[value_off + 8] = maj;
+    p[value_off + 9] = min;
+    wr16le(p + value_off + 10, flags);
+
     return p + total;
 }
 
@@ -3265,21 +3615,60 @@ static u8* ntfs_add_attr_index_root(u8 *p) {
     return p + total;
 }
 
-static u8* ntfs_add_attr_data_nonres(u8 *p, u64 total_clusters, u64 lcn, u64 total_bytes) {
-    u8 run[16];
-    int rlen = ntfs_encode_run(run, total_clusters, lcn);
-    u32 total = (0x40 + rlen + 7) & ~7u;
+static u8* ntfs_add_attr_data_nonres(u8 *p, u64 total_clusters,
+                                     u64 lcn, u64 total_bytes) {
+    if (total_clusters == 0)
+        return ntfs_add_attr_data_res_empty(p, NULL);
 
-    wr32le(p + 0, NTFS_AT_DATA);
-    wr32le(p + 4, total);
-    p[8] = 1; p[9] = 0;
-    wr16le(p + 0x20, 0x40);
+    u8 run[16];
+    int run_len = ntfs_encode_run(run, total_clusters, (s64)lcn);
+    if (run_len <= 0) return p;
+
+    const u32 run_off = 0x40;
+    const u32 total = (run_off + (u32)run_len + 7) & ~7u;
+
+    memset(p, 0, total);
+    wr32le(p + 0x00, NTFS_AT_DATA);
+    wr32le(p + 0x04, total);
+    p[0x08] = 1;
+    p[0x09] = 0;
+    wr16le(p + 0x0A, 0);
+    wr16le(p + 0x0C, 0);
     wr64le(p + 0x10, 0);
     wr64le(p + 0x18, total_clusters - 1);
-    wr64le(p + 0x28, total_clusters * g_ntfs_clus_size);
+    wr16le(p + 0x20, (u16)run_off);
+    wr16le(p + 0x22, 0);
+    wr32le(p + 0x24, 0);
+    wr64le(p + 0x28, total_clusters * (u64)g_ntfs_clus_size);
     wr64le(p + 0x30, total_bytes);
     wr64le(p + 0x38, total_bytes);
-    memcpy(p + 0x40, run, rlen);
+    memcpy(p + run_off, run, (size_t)run_len);
+
+    return p + total;
+}
+
+static u8* ntfs_add_attr_data_res_empty(u8 *p, const char *name) {
+    u32 name_len = name ? (u32)strlen(name) : 0;
+    if (name_len > 255) name_len = 255;
+
+    const u32 name_off = 0x18;
+    const u32 value_off = (name_len == 0)
+        ? 0x18
+        : ((name_off + name_len * 2 + 7) & ~7u);
+    const u32 total = value_off;
+
+    memset(p, 0, total);
+    wr32le(p + 0x00, NTFS_AT_DATA);
+    wr32le(p + 0x04, total);
+    p[0x08] = 0;
+    p[0x09] = (u8)name_len;
+    wr16le(p + 0x0A, name_len ? (u16)name_off : 0);
+    wr16le(p + 0x0C, 0);
+    wr16le(p + 0x10, 0);
+    wr16le(p + 0x14, (u16)value_off);
+
+    for (u32 i = 0; i < name_len; i++)
+        wr16le(p + name_off + i * 2, (u8)name[i]);
 
     return p + total;
 }
@@ -3453,20 +3842,24 @@ static u8* ntfs_add_attr_index_root_large(u8 *p) {
     return p + total;
 }
 static u8* ntfs_add_attr_std_info(u8 *p, u64 ntfs_time, u32 file_attr) {
-    u32 total = 0x18 + 0x48; /* 96 bytes total payload */
-    wr32le(p + 0, 0x10);
-    wr32le(p + 4, total);
-    p[8] = 0; p[9] = 0;
-    
-    /* FIX: Name offset must point to the end of the header (0x18), even if Name Length is 0 */
-    wr16le(p + 0x0A, 0x18); 
-    
+    const u32 value_len = 0x48;
+    const u32 value_off = 0x18;
+    const u32 total = 0x60;
+
+    memset(p, 0, total);
+    wr32le(p + 0x00, 0x10);
+    wr32le(p + 0x04, total);
+    p[0x08] = 0;
+    p[0x09] = 0;
+    wr16le(p + 0x0A, 0);             /* No attribute name */
     wr16le(p + 0x0C, 0);
-    wr16le(p + 0x10, 0x48); 
-    wr16le(p + 0x14, 0x18);
-    for (int i = 0; i < 4; i++) wr64le(p + 0x18 + i * 8, ntfs_time);
-    wr32le(p + 0x38, file_attr);
-    memset(p + 0x3C, 0, 0x48 - 0x24); 
+    wr16le(p + 0x10, (u16)value_len);
+    wr16le(p + 0x14, (u16)value_off);
+
+    for (u32 i = 0; i < 4; i++)
+        wr64le(p + value_off + i * 8, ntfs_time);
+
+    wr32le(p + value_off + 0x20, file_attr);
     return p + total;
 }
 
@@ -3581,34 +3974,30 @@ static int ntfs_encode_run(u8 *out, u64 len, s64 lcn) {
 static void ntfs_format_init_record(u8 *rec, u32 mft_index, u16 flags) {
     memset(rec, 0, 1024);
     memcpy(rec, "FILE", 4);
-    
-    *(u16*)(rec + 0x04) = 0x30; /* USA Offset */
-    *(u16*)(rec + 0x06) = 3;    /* USA Count (1024 / 512 + 1) */
-    *(u64*)(rec + 0x08) = 0;    /* LSN */
-    
-    u16 seq_num = (mft_index >= 2 && mft_index <= 15) ? (u16)mft_index : 1;
-    *(u16*)(rec + 0x10) = seq_num;
-    
-    *(u16*)(rec + 0x12) = 1;    /* Hard link count */
-    *(u16*)(rec + 0x14) = 0x38; /* First attribute offset */
-    *(u16*)(rec + 0x16) = flags;/* Flags (0x01 In-Use, 0x02 Dir) */
-    
-    /* CORRECTED: Force 8-byte alignment immediately */
-    *(u32*)(rec + 0x18) = 0x40; /* Bytes In Use (0x38 + 8 bytes padding) */
-    *(u32*)(rec + 0x1C) = 1024; /* Allocated Size */
-    *(u64*)(rec + 0x20) = 0;    /* Base File Record */
-    *(u16*)(rec + 0x28) = 1;    /* Next Attribute ID */
-    *(u32*)(rec + 0x2C) = mft_index;/* MFT Record Number */
-    
-    /* REMOVED: Premature USN injection at 0x1FE/0x3FE */
-    
-    *(u32*)(rec + 0x38) = 0xFFFFFFFF; /* End of attributes marker */
-}
 
+    wr16le(rec + 0x04, 0x30);
+    wr16le(rec + 0x06, 3);
+    wr64le(rec + 0x08, 0);
+
+    u16 seq_num = (mft_index >= 2 && mft_index <= 15)
+        ? (u16)mft_index
+        : 1;
+    wr16le(rec + 0x10, seq_num);
+    wr16le(rec + 0x12, 1);
+    wr16le(rec + 0x14, 0x38);
+    wr16le(rec + 0x16, flags);
+    /* bytes_in_use is 8-byte aligned past the end marker, as Windows writes it */
+    wr32le(rec + 0x18, 0x40);
+    wr32le(rec + 0x1C, 1024);
+    wr64le(rec + 0x20, 0);
+    wr16le(rec + 0x28, 1);
+    wr32le(rec + 0x2C, mft_index);
+    wr32le(rec + 0x38, 0xFFFFFFFF);
+}
 static int ntfs_free_clusters(const u8 *runs) {
     u8 b_rec[8192];
     if (ntfs_read_mft_record(6, b_rec) != 0) return -1; /* MFT 6 = $Bitmap */
-    
+
     const u8 *b_data = ntfs_find_attr(b_rec, NTFS_AT_DATA, 0);
     if (!b_data) return -2;
 
@@ -3623,20 +4012,20 @@ static int ntfs_free_clusters(const u8 *runs) {
         if (want > 65536) want = 65536;
         int got = ntfs_read_attr_range(b_rec, b_data, done, want, bitmap + done);
         if (got <= 0) break;
-        done += got;
+        done += (u64)got;
     }
 
-    /* 2. Traverse the deleted file's runlist and un-toggle bits */
+    /* 2. Traverse the runlist and clear bits */
     int pos = 0, modified = 0;
     s64 lcn_acc = 0;
     u64 t_len; s64 t_lcn;
 
     while (ntfs_run_next(runs, &pos, &lcn_acc, &t_len, &t_lcn) > 0) {
-        if (t_lcn >= 0) { /* Ignore sparse runs */
+        if (t_lcn >= 0) {
             for (u64 c = 0; c < t_len; c++) {
                 u64 clu = (u64)t_lcn + c;
                 if (clu < b_size * 8) {
-                    bitmap[clu / 8] &= ~(1 << (clu % 8));
+                    bitmap[clu / 8] &= (u8)~(1u << (clu % 8));
                 }
             }
             modified = 1;
@@ -3651,7 +4040,7 @@ static int ntfs_free_clusters(const u8 *runs) {
 
         while (ntfs_run_next(b_runs, &pos, &lcn_acc, &t_len, &t_lcn) > 0) {
             if (t_lcn >= 0 && b_done < b_size) {
-                u64 lba = g_ntfs_part_lba + t_lcn * g_ntfs_spc;
+                u64 lba = (u64)g_ntfs_part_lba + (u64)t_lcn * g_ntfs_spc;
                 u64 bytes = t_len * g_ntfs_clus_size;
                 if (b_done + bytes > b_size) bytes = b_size - b_done;
                 write_sec((u32)lba, bitmap + b_done, (u32)((bytes + 511) / 512));
@@ -4669,52 +5058,31 @@ static void insert_indx_entry(u8 *buf, u64 parent_ref, const char *name, u64 chi
 static void init_indx_block(u8 *blk, u64 vcn) {
     memset(blk, 0, 4096);
     memcpy(blk, "INDX", 4);
-    wr16le(blk + 0x04, 0x28);               
-    wr16le(blk + 0x06, 9);                  
-    wr64le(blk + 0x08, 0);                  
-    wr64le(blk + 0x10, vcn);                
-    
-    wr32le(blk + 0x18, 0x28);               
-    wr32le(blk + 0x1C, 0x38);               
-    wr32le(blk + 0x20, 4096 - 0x18); 
-    blk[0x24] = 0x00;                       
-    
-    u8 *e = blk + 0x18 + 0x28;              
+
+    /* 4096 bytes = 8 sectors of 512 bytes -> usa_count = 9 */
+    const u16 usa_off = 0x28;
+    const u16 usa_cnt = 9;
+
+    wr16le(blk + 0x04, usa_off);
+    wr16le(blk + 0x06, usa_cnt);
+    wr64le(blk + 0x08, 0);
+    wr64le(blk + 0x10, vcn);
+
+    /* INDEX_HEADER at 0x18; its offsets are relative to 0x18.
+       The fixup array lives at 0x28..0x39, first entry at abs 0x40. */
+    u8 *ihdr = blk + 0x18;
+    wr32le(ihdr + 0x00, 0x28);    /* first entry offset (abs 0x40) */
+    wr32le(ihdr + 0x04, 0x38);    /* end of entries: 16-byte end entry */
+    wr32le(ihdr + 0x08, 4096 - 0x18); /* allocated size: to record end (0x0FE8) */
+    ihdr[0x0C] = 0x00;            /* leaf node */
+
+    u8 *e = ihdr + 0x28;          /* end entry at abs 0x40 */
     wr64le(e + 0x00, 0);
-    wr16le(e + 0x08, 0x10);                 
-    wr16le(e + 0x0A, 0);                    
-    wr16le(e + 0x0C, 0x02);                 
+    wr16le(e + 0x08, 0x10);
+    wr16le(e + 0x0A, 0);
+    wr16le(e + 0x0C, 0x02);       /* INDEX_ENTRY_END */
     wr16le(e + 0x0E, 0);
-    
-    wr16le(blk + 0x28, 1);                  
 }
-
-static u8* ntfs_add_attr_data_res_empty(u8 *p, const char *name) {
-    u32 name_len = name ? (u32)strlen(name) : 0;
-    u32 name_size = name_len * 2;
-    u32 attr_hdr_len = (0x18 + name_size + 7) & ~7u; 
-    u32 total = attr_hdr_len; 
-
-    wr32le(p + 0, 0x80);          
-    wr32le(p + 4, total);         
-    p[8] = 0; p[9] = (u8)name_len;    
-    wr16le(p + 0x0A, 0x18);       
-    wr16le(p + 0x0C, 0);          
-    wr16le(p + 0x0E, 0);          
-    wr32le(p + 0x10, 0);          
-    wr16le(p + 0x14, (u16)attr_hdr_len); 
-    p[0x16] = 0; p[0x17] = 0;     
-
-    if (name_len > 0) {
-        for (u32 i = 0; i < name_len; i++) {
-            wr16le(p + 0x18 + (i * 2), (unsigned char)name[i]);
-        }
-    }
-    
-    memset(p + 0x18 + name_size, 0, total - (0x18 + name_size));
-    return p + total;
-}
-
 static void print_owner_sid(u8 *sd_data) {
     u32 owner_off = *(u32*)(sd_data + 0x04); /* Offset to Owner SID */
     if (owner_off == 0) return;
@@ -5116,33 +5484,28 @@ static int ntfs_read_runlist(const u8 *runlist, u8 *out_buf, u32 alloc_size) {
 }
 
 static int ntfs_apply_fixups(u8 *rec, u32 rec_size) {
-    /* Verify this is actually an MFT record or Directory Index block */
     if (memcmp(rec, "FILE", 4) != 0 && memcmp(rec, "INDX", 4) != 0) {
-        return -1; 
+        return -1;
     }
 
-    u16 usa_offset = *(u16*)(rec + 0x04);
-    u16 usa_count  = *(u16*)(rec + 0x06);
-    
-    if (usa_count == 0 || usa_offset + usa_count * 2 > rec_size) return 0;
+    u16 usa_offset = rd16le(rec + 0x04);
+    u16 usa_count  = rd16le(rec + 0x06);
 
-    u16 seq_num = *(u16*)(rec + usa_offset);
-    u16 *usa = (u16*)(rec + usa_offset + 2);
+    if (usa_count == 0 || (u32)usa_offset + (u32)usa_count * 2u > rec_size) return 0;
 
-    /* Fixups in NTFS are ALWAYS every 512 bytes, regardless of disk sector size */
+    u16 seq_num = rd16le(rec + usa_offset);
+
     for (u32 i = 1; i < usa_count; i++) {
-        u32 sec_end = i * 512 - 2;
-        if (sec_end + 2 > rec_size) break;
-        
-        /* Check for torn writes */
-        if (*(u16*)(rec + sec_end) != seq_num) return -1; 
-        
-        /* Restore original hidden bytes */
-        *(u16*)(rec + sec_end) = usa[i - 1];              
+        u32 sec_end = i * 512u - 2u;
+        if (sec_end + 2u > rec_size) break;
+
+        if (rd16le(rec + sec_end) != seq_num) return -1;
+
+        u16 orig = rd16le(rec + usa_offset + 2u + (i - 1u) * 2u);
+        wr16le(rec + sec_end, orig);
     }
     return 0;
 }
-
 static int vhd_translate_lba(u32 lba, u64 *out_file_offset) {
     if (!g_vhd.isOpen) return -1;
 
@@ -5175,14 +5538,14 @@ static int vhd_translate_lba(u32 lba, u64 *out_file_offset) {
     return -1;
 }
 
-static void write_attr_def(u8 *p, const char *name, u32 type, u32 flags, u64 min_sz, u64 max_sz) {
-    for(int i = 0; name[i]; i++) {
-        p[i * 2] = name[i];
-        p[(i * 2) + 1] = 0;
-    }
+static void write_attr_def(u8 *p, const char *name, u32 type, u32 flags,
+                           u64 min_sz, u64 max_sz) {
+    memset(p, 0, 160);
+
+    for (u32 i = 0; name[i] && i < 64; i++)
+        wr16le(p + i * 2, (u8)name[i]);
+
     wr32le(p + 128, type);
-    wr32le(p + 132, 0); 
-    wr32le(p + 136, 0); 
     wr32le(p + 140, flags);
     wr64le(p + 144, min_sz);
     wr64le(p + 152, max_sz);
@@ -6640,38 +7003,38 @@ static int ntfs_read_mft_record(u64 rec, u8 *buf) {
 static int ntfs_write_mft_record(u64 rec, const u8 *buf_in) {
     u8 buf[8192];
     u32 rsz = (u32)g_ntfs_mft_rec;
-    if (rsz > sizeof(buf)) return -1;
+    if (rsz == 0 || rsz > sizeof(buf) || (rsz % 512) != 0) return -1;
     memcpy(buf, buf_in, rsz);
-    
-    u16 usa_off = rd16le(buf + 4);
-    u16 usa_cnt = rd16le(buf + 6);
+
+    u16 usa_off = rd16le(buf + 0x04);
+    u16 usa_cnt = rd16le(buf + 0x06);
     u32 secs_in_rec = rsz / 512;
-    
-    if (usa_cnt == secs_in_rec + 1) {
-        u16 usn = (u16)(rd16le(buf + usa_off) + 1);
-        if (usn == 0) usn = 1; 
+
+    if (usa_cnt == secs_in_rec + 1 &&
+        (u32)usa_off + (u32)usa_cnt * 2u <= rsz) {
+        u16 usn = (u16)(rd16le(buf + usa_off) + 1u);
+        if (usn == 0) usn = 1;
         wr16le(buf + usa_off, usn);
         for (u32 i = 0; i < secs_in_rec; i++) {
-            u8 *tail = buf + i * 512 + 510;
-            wr16le(buf + usa_off + 2 + i * 2, rd16le(tail));
+            u8 *tail = buf + i * 512u + 510u;
+            wr16le(buf + usa_off + 2u + i * 2u, rd16le(tail));
             wr16le(tail, usn);
         }
     }
-    
-    /* Strip the 16-bit sequence number */
+
     u64 safe_rec = rec & 0x0000FFFFFFFFFFFFULL;
-    u64 byte_off = g_ntfs_mft_lcn * g_ntfs_clus_size + safe_rec * g_ntfs_mft_rec;
-    u32 sec = (u32)(g_ntfs_part_lba + byte_off / 512);
+    u64 byte_off = (u64)g_ntfs_mft_lcn * g_ntfs_clus_size + safe_rec * g_ntfs_mft_rec;
+    u32 sec = (u32)(g_ntfs_part_lba + byte_off / 512u);
     u8 tmp[8192];
-    u32 nsecs = rsz / 512;
-    
+    u32 nsecs = rsz / 512u;
+
     if (read_sec(sec, tmp, nsecs) != 0) return -2;
     memcpy(tmp, buf, rsz);
     int rc = write_sec(sec, tmp, nsecs);
 
     if (rc == 0 && safe_rec < 4 && g_ntfs_mft_mirr_lcn > 0) {
-        u64 mbyte_off = g_ntfs_mft_mirr_lcn * g_ntfs_clus_size + safe_rec * g_ntfs_mft_rec;
-        u32 msec = (u32)(g_ntfs_part_lba + mbyte_off / 512);
+        u64 mbyte_off = (u64)g_ntfs_mft_mirr_lcn * g_ntfs_clus_size + safe_rec * g_ntfs_mft_rec;
+        u32 msec = (u32)(g_ntfs_part_lba + mbyte_off / 512u);
         if (read_sec(msec, tmp, nsecs) == 0) {
             memcpy(tmp, buf, rsz);
             write_sec(msec, tmp, nsecs);
@@ -7256,8 +7619,7 @@ static int ntfs_add_file(const char *host_path, const char *name, u64 parent_ref
 
     wr32le(p, 0xFFFFFFFF); /* Attribute list terminator */
     u32 bytes_in_use = (u32)(p + 4 - rec);
-    bytes_in_use = (bytes_in_use + 7) & ~7; /* Force 8-byte alignment */
-    wr32le(rec + 0x18, bytes_in_use);
+    wr32le(rec + 0x18, (bytes_in_use + 7) & ~7);
 
     if (ntfs_write_mft_record(rec_no, rec) != 0) return -5;
 
@@ -7287,8 +7649,7 @@ static u64 ntfs_mkdir(const char *name, u64 parent_ref) {
 
     wr32le(p, 0xFFFFFFFF);
     u32 bytes_in_use = (u32)(p + 4 - rec);
-    bytes_in_use = (bytes_in_use + 7) & ~7; /* Force 8-byte alignment */
-    wr32le(rec + 0x18, bytes_in_use);
+    wr32le(rec + 0x18, (bytes_in_use + 7) & ~7);
 
     if (ntfs_write_mft_record(rec_no, rec) != 0) return 0;
 
