@@ -9,61 +9,47 @@
 
 #ifndef PDF_H
 #define PDF_H
-
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
 #include <math.h>
 #include <time.h>
-
 #ifdef _WIN32
 #include <windows.h>
 #pragma comment(lib, "msimg32.lib")
 #endif
-
 #include "miniz.h"
 #include "stb_truetype.h"
 #include "stb_image.h"
-
 #include "miniz.h"
-
 #ifndef PDF_MAX_PAGES
 #define PDF_MAX_PAGES 256
 #endif
-
 #ifndef PDF_MAX_OBJS
 #define PDF_MAX_OBJS 2048
 #endif
-
 #ifndef PDF_MAX_MATCHES
 #define PDF_MAX_MATCHES 512
 #endif
-
 #ifndef PDF_ANN_MAX_POINTS
 #define PDF_ANN_MAX_POINTS 64
 #endif
-
 #ifndef PDF_ANN_MAX_SHAPES
 #define PDF_ANN_MAX_SHAPES 40
 #endif
-
 #ifndef PDF_ANN_MAX_DIMS
 #define PDF_ANN_MAX_DIMS 32
 #endif
-
 #ifndef PI
 #define PI 3.14159265358979323846
 #endif
-
 #ifndef MIN
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
 #endif
-
 #ifndef MAX
 #define MAX(a, b) ((a) > (b) ? (a) : (b))
 #endif
-
 typedef struct {
     int id;
     int gen;
@@ -181,10 +167,12 @@ typedef struct {
 int pdf_get_info_fields(PdfDoc* doc, PdfInfoFields* out);
 int pdf_save_with_info(PdfDoc* doc, const char* out_filepath, const PdfInfoFields* fields);
 
-/* Sidecar ink-annotation editing (uses the built-in PdfVectorAnnotation
+/* Sidecar ink and text annotation editing (uses the built-in PdfVectorAnnotation
    shapes, rendered on top of page content by pdf_render_page). Coordinates
    are page units with a top-left origin, matching the sidecar renderer. */
 PdfAnnShape* pdf_ann_begin_ink(PdfDoc* doc, int page_idx, COLORREF color, int stroke_width);
+PdfAnnShape* pdf_ann_begin_text(PdfDoc* doc, int page_idx, double x, double y,
+                                COLORREF color, const char* text, int font_size);
 int pdf_ann_save_page(PdfDoc* doc, int page_idx);
 int pdf_ann_clear_page(PdfDoc* doc, int page_idx);
 
@@ -196,7 +184,6 @@ int pdf_get_page_text(PdfDoc* doc, int page_idx, char* out, int out_size);
 int pdf_get_page_text_items(PdfDoc* doc, int page_idx, PdfTextItem* items, int max_items);
 
 #ifdef PDF_IMPLEMENTATION
-
 static char* pdf_ann_find_quote(char* start) {
     char* p = start;
     while (*p) {
@@ -217,6 +204,27 @@ static void pdf_ann_unescape_c_string(const char* in, char* out, int maxLen) {
         else { *out++ = *in++; len++; }
     }
     *out = '\0';
+}
+
+static void pdf_ann_escape_c_string(const char* in, char* out, int maxLen) {
+    int len = 0;
+    if (!out || maxLen <= 0) return;
+    out[0] = '\0';
+    if (!in) return;
+    while (*in && len < maxLen - 3) {
+        if (*in == '\r' && *(in + 1) == '\n') {
+            out[len++] = '\\'; out[len++] = 'n';
+            in += 2;
+        } else if (*in == '\n' || *in == '\r') {
+            out[len++] = '\\'; out[len++] = 'n';
+            in++;
+        } else if (*in == '"' || *in == '\\') {
+            out[len++] = '\\'; out[len++] = *in++;
+        } else {
+            out[len++] = *in++;
+        }
+    }
+    out[len] = '\0';
 }
 
 static void pdf_ann_format_dimension(double val, const char* unit, char* outBuf) {
@@ -659,8 +667,6 @@ static void pdf_render_vector_annotations(HDC dc, PdfVectorAnnotation* ann, doub
 
 static size_t pdf_find_trailer(const char* data, size_t size) {
     if (!data || size < 7) return 0;
-    /* Start at the last position where a full 7-byte "trailer" token fits,
-       so memcmp never reads past the end of the buffer. */
     const char* p = data + size - 7;
     const char* limit = data + 10;
     while (p > limit) {
@@ -673,8 +679,6 @@ static size_t pdf_find_trailer(const char* data, size_t size) {
 static void pdf_extract_stream(const char* obj_ptr, char** out_stream, size_t* out_len);
 static const char* pdf_get_object_data(PdfDoc* doc, int id);
 
-/* Find "startxref" by scanning backwards (xref-stream PDFs have no trailer
-   keyword for the forward search to anchor on). */
 static size_t pdf_find_startxref(const char* data, size_t size) {
     if (!data || size < 9) return 0;
     const char* p = data + size - 9;
@@ -685,8 +689,6 @@ static size_t pdf_find_startxref(const char* data, size_t size) {
     return 0;
 }
 
-/* Insert or update an xref entry. overwrite=0 keeps the first (newest, for
-   /Prev chains); overwrite=1 lets a rebuild scan prefer the last occurrence. */
 static void pdf_xref_set(PdfDoc* doc, int id, int gen, size_t offset,
                          const char* ptr, int overwrite) {
     if (!doc || id <= 0) return;
@@ -714,8 +716,6 @@ static const char* pdf_objstm_object(PdfDoc* doc, int slot, int index) {
     return doc->objstm_buf[slot] + doc->objstm_off[slot][index];
 }
 
-/* Decompress an ObjStm container and index the objects inside it. Each
-   object is NUL-terminated in place so downstream strstr scanning is safe. */
 static int pdf_load_objstm(PdfDoc* doc, int objstm_id) {
     if (!doc) return -1;
     for (int i = 0; i < doc->objstm_count; i++) {
@@ -757,9 +757,6 @@ static int pdf_load_objstm(PdfDoc* doc, int objstm_id) {
         doc->objstm_off[slot][stored] = (int)start;
         stored++;
     }
-    /* NUL-terminate each object's text inside the shared buffer. The byte
-       just before the next object is separator whitespace; the last object
-       ends at the buffer's own NUL. */
     for (int k = 0; k < stored; k++) {
         size_t start = (size_t)doc->objstm_off[slot][k];
         size_t end = (k + 1 < stored) ? (size_t)doc->objstm_off[slot][k + 1] : len;
@@ -776,8 +773,6 @@ static int pdf_load_objstm(PdfDoc* doc, int objstm_id) {
     return slot;
 }
 
-/* Parse a cross-reference stream (PDF 1.5+), following /Prev chains. Also
-   picks up /Root and /Encrypt from the stream dictionaries. */
 static void pdf_parse_xref_stream(PdfDoc* doc, size_t offset) {
     if (!doc || !doc->data || offset == 0 || offset >= doc->size) return;
     size_t pos = offset;
@@ -888,9 +883,6 @@ static void pdf_parse_xref_stream(PdfDoc* doc, size_t offset) {
     }
 }
 
-/* Last-resort recovery: scan the whole file for "N G obj" headers and index
-   every object found (the last occurrence wins, matching incremental
-   updates). Used when the xref table/stream is missing or corrupt. */
 static void pdf_rebuild_xref(PdfDoc* doc) {
     if (!doc || !doc->data || doc->size < 8) return;
     const char* p = doc->data;
@@ -968,7 +960,6 @@ static void pdf_parse_xref(PdfDoc* doc) {
             }
         }
     } else {
-        /* PDF 1.5+ cross-reference stream */
         pdf_parse_xref_stream(doc, xref_offset);
     }
 }
@@ -987,8 +978,6 @@ static const char* pdf_get_object_data(PdfDoc* doc, int id) {
 }
 
 static void pdf_parse_pages_tree(PdfDoc* doc, const char* obj_ptr) {
-    /* Depth limit: a malformed or self-referencing /Pages tree must not
-       recurse until the stack overflows. */
     static int depth = 0;
     if (depth > 16) return;
     depth++;
@@ -1044,8 +1033,6 @@ static void pdf_extract_stream(const char* obj_ptr, char** out_stream, size_t* o
                 *out_len = uncomp_len;
                 return;
             }
-            /* realloc failed: release the buffer and fall through to the raw
-               copy below instead of writing past the end of the allocation. */
             free(uncomp_buf);
         } else if (uncomp_buf) {
             free(uncomp_buf);
@@ -1063,15 +1050,6 @@ static void pdf_extract_stream(const char* obj_ptr, char** out_stream, size_t* o
 
 /* ============================================================================
    CONTENT-STREAM INTERPRETER
-   Tokenizes a page's content stream and executes the common PDF operators:
-     - graphics state: q Q cm w J j
-     - colors: rg RG g G k K sc scn SC SCN
-     - paths: m l c re h, painting: S s f F f* B B* b b* n (W/W* ignored)
-     - text: BT ET Tf Td TD Tm T* TL Tj TJ ' "
-     - XObjects: Do (DCTDecode images and Form XObjects)
-   Unknown operators, inline images (BI...EI) and clipping are skipped safely.
-   The same interpreter runs in "collect" mode (hdc == NULL / collect == 1) to
-   extract text with positions for pdf_get_page_text* and the search index.
    ============================================================================ */
 
 #define PDF_MAX_OPERANDS 32
@@ -1081,10 +1059,6 @@ static void pdf_extract_stream(const char* obj_ptr, char** out_stream, size_t* o
 #define PDF_TOUNI_MAX 160
 #define PDF_TOUNI_UNITS 4
 #define PDF_MAX_GLYPH_PX 2000
-
-/* One mapping from a 2-byte CID (or 1-byte code) to up to 4 UTF-16 code units.
-   bfchar entries have lo == hi; bfrange entries are expanded to one entry per
-   code so n_units stays meaningful. */
 typedef struct {
     int lo, hi;
     unsigned short uni[PDF_TOUNI_UNITS];
@@ -1110,27 +1084,27 @@ typedef struct {
 } PdfResEntry;
 
 typedef struct {
-    double fill[3];      /* fill color, 0..1 */
-    double stroke[3];    /* stroke color, 0..1 */
-    double lw;           /* line width in PDF units */
-    double ctm[6];       /* current transformation matrix */
-    double tm[6];        /* text line matrix (text space) */
-    double tl;           /* text leading */
+    double fill[3];
+    double stroke[3];
+    double lw;
+    double ctm[6];
+    double tm[6];
+    double tl;
     double font_size;
     int font_bold;
-    double alpha;        /* /ca from ExtGState: 1.0 opaque, 0.0 invisible */
-    int two_byte;        /* Type0 / Identity-H font: codes are 2-byte CIDs */
-    void* embedded;      /* PdfEmbeddedFont* when the font file is embedded */
-    double tc;           /* Tc character spacing, text space units */
-    double tw;           /* Tw word spacing, text space units */
-    double tz;           /* Tz horizontal scaling, percent (100 = normal) */
-    double tlm[6];       /* text line matrix (Td/TD/T* operate on this) */
-    char face[32];       /* GDI face name for the fallback font path */
-    int tr;              /* text render mode Tr: 0 fill, 1 stroke, 3/7 invisible */
+    double alpha;
+    int two_byte;
+    void* embedded;
+    double tc;
+    double tw;
+    double tz;
+    double tlm[6];
+    char face[32];
+    int tr;
 } PdfGState;
 
 typedef struct {
-    double px[PDF_MAX_PATH_PTS];   /* path points, PDF user space (CTM applied) */
+    double px[PDF_MAX_PATH_PTS];
     double py[PDF_MAX_PATH_PTS];
     int count;
     int closed;
@@ -1139,20 +1113,20 @@ typedef struct {
 typedef struct {
     PdfDoc* doc;
     int page_idx;
-    int dev_x, dev_y, dev_w, dev_h;      /* device target rect */
-    double scale_x, scale_y;             /* PDF units -> device pixels */
-    HDC hdc;                             /* NULL in collect mode */
-    int collect;                         /* record text instead of drawing */
+    int dev_x, dev_y, dev_w, dev_h;
+    double scale_x, scale_y;
+    HDC hdc;
+    int collect;
     PdfTextItem* items;
     int item_count, item_max;
-    const char* highlight_text;          /* active search match text, or NULL */
+    const char* highlight_text;
     PdfResEntry fonts[PDF_MAX_RES_ENTRIES];
     int font_count;
     PdfResEntry xobjs[PDF_MAX_RES_ENTRIES];
     int xobj_count;
-    PdfResEntry egs[PDF_MAX_RES_ENTRIES];  /* /ExtGState resources */
+    PdfResEntry egs[PDF_MAX_RES_ENTRIES];
     int egs_count;
-    double base_ctm[6];                  /* page /Rotate transform */
+    double base_ctm[6];
     int use_base;
 } PdfRendCtx;
 
@@ -1161,19 +1135,16 @@ typedef struct {
     PdfGState gs[PDF_GSTATE_STACK];
     int gs_top;
     PdfPath path;
-    double last_x, last_y;               /* current point, untransformed */
+    double last_x, last_y;
     PdfOperand ops[PDF_MAX_OPERANDS];
     int nops;
     int arr_begin, arr_end;
     int dict_depth;
-    PdfToUniEntry touni[PDF_TOUNI_MAX];  /* ToUnicode CMap of the active font */
+    PdfToUniEntry touni[PDF_TOUNI_MAX];
     int touni_count;
 } PdfInterp;
 
 static void pdf_interpret_stream(PdfRendCtx* ctx, const char* data, size_t len, int depth);
-
-
-/* ---------- scanner ---------- */
 
 typedef struct {
     const char* p;
@@ -1218,7 +1189,6 @@ static int pdf_hex_val(char c) {
 #define PDF_TOK_ARR_CLOSE  6
 #define PDF_TOK_DICT_OPEN  7
 #define PDF_TOK_DICT_CLOSE 8
-
 static int pdf_scan_token(PdfScanner* sc, PdfOperand* op, char* opname, int opname_max) {
     op->type = (PdfOperandType)0;
     op->num = 0.0;
@@ -1229,7 +1199,7 @@ static int pdf_scan_token(PdfScanner* sc, PdfOperand* op, char* opname, int opna
     if (sc->p >= sc->end) return PDF_TOK_EOF;
     char c = *sc->p;
 
-    if (c == '(') {                                   /* literal string */
+    if (c == '(') {
         sc->p++;
         int len = 0, depth = 1;
         while (sc->p < sc->end && len < (int)sizeof(op->str) - 1) {
@@ -1240,7 +1210,7 @@ static int pdf_scan_token(PdfScanner* sc, PdfOperand* op, char* opname, int opna
                 else if (e == 'r') op->str[len++] = '\r';
                 else if (e == 't') op->str[len++] = '\t';
                 else if (e == 'b' || e == 'f') op->str[len++] = ' ';
-                else if (e >= '0' && e <= '7') {      /* octal escape */
+                else if (e >= '0' && e <= '7') {
                     int v = e - '0', k = 0;
                     while (k < 2 && sc->p < sc->end && *sc->p >= '0' && *sc->p <= '7') {
                         v = v * 8 + (*sc->p - '0');
@@ -1266,7 +1236,7 @@ static int pdf_scan_token(PdfScanner* sc, PdfOperand* op, char* opname, int opna
 
     if (c == '<' && sc->p + 1 < sc->end && sc->p[1] == '<') { sc->p += 2; return PDF_TOK_DICT_OPEN; }
     if (c == '>' && sc->p + 1 < sc->end && sc->p[1] == '>') { sc->p += 2; return PDF_TOK_DICT_CLOSE; }
-    if (c == '<') {                                   /* hex string */
+    if (c == '<') {
         sc->p++;
         int len = 0, hi = -1;
         while (sc->p < sc->end && len < (int)sizeof(op->str) - 1) {
@@ -1283,12 +1253,12 @@ static int pdf_scan_token(PdfScanner* sc, PdfOperand* op, char* opname, int opna
         op->type = PDF_OPND_STR;
         return PDF_TOK_STR;
     }
-    if (c == '>') { sc->p++; return PDF_TOK_DICT_CLOSE; }   /* stray */
+    if (c == '>') { sc->p++; return PDF_TOK_DICT_CLOSE; }
     if (c == '[') { sc->p++; return PDF_TOK_ARR_OPEN; }
     if (c == ']') { sc->p++; return PDF_TOK_ARR_CLOSE; }
-    if (c == '{' || c == '}') { sc->p++; return PDF_TOK_OP; }  /* ignored empty op */
+    if (c == '{' || c == '}') { sc->p++; return PDF_TOK_OP; }
 
-    if (c == '/') {                                   /* name */
+    if (c == '/') {
         sc->p++;
         int len = 0;
         while (sc->p < sc->end && !pdf_tok_is_delim(*sc->p) && len < (int)sizeof(op->str) - 1) {
@@ -1304,7 +1274,7 @@ static int pdf_scan_token(PdfScanner* sc, PdfOperand* op, char* opname, int opna
         return PDF_TOK_NAME;
     }
 
-    if ((c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.') {   /* number */
+    if ((c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.') {
         char buf[64];
         int len = 0;
         while (sc->p < sc->end && len < 63 &&
@@ -1318,7 +1288,7 @@ static int pdf_scan_token(PdfScanner* sc, PdfOperand* op, char* opname, int opna
         return PDF_TOK_NUM;
     }
 
-    {                                                 /* operator */
+    {
         int len = 0;
         while (sc->p < sc->end && !pdf_tok_is_delim(*sc->p) && len < opname_max - 1) {
             opname[len++] = *sc->p++;
@@ -1327,8 +1297,6 @@ static int pdf_scan_token(PdfScanner* sc, PdfOperand* op, char* opname, int opna
         return PDF_TOK_OP;
     }
 }
-
-/* ---------- helpers ---------- */
 
 static double pdf_clamp01(double v) {
     if (v < 0.0) return 0.0;
@@ -1358,11 +1326,6 @@ static void pdf_ctm_apply(const double* m, double x, double y, double* ox, doubl
     *oy = m[1] * x + m[3] * y + m[5];
 }
 
-/* Parse an inline resource dictionary such as /Font << /F1 4 0 R /F2 5 0 R >>
-   from an object, mapping resource names to object ids. */
-/* Return the object that holds a page's resource maps: the page itself, an
-   indirect /Resources reference, or the nearest ancestor in the /Pages tree
-   (resource inheritance). */
 static const char* pdf_page_resources_obj(PdfDoc* doc, int page_id) {
     if (!doc || page_id <= 0) return NULL;
     int id = page_id;
@@ -1374,8 +1337,8 @@ static const char* pdf_page_resources_obj(PdfDoc* doc, int page_id) {
         if (res) {
             const char* r = res + 10;
             while (*r == ' ' || *r == '\r' || *r == '\n' || *r == '\t') r++;
-            if (*r == '<') return obj;              /* inline dictionary */
-            if (isdigit((unsigned char)*r)) {       /* indirect reference */
+            if (*r == '<') return obj;
+            if (isdigit((unsigned char)*r)) {
                 const char* robj = pdf_get_object_data(doc, atoi(r));
                 if (robj) return robj;
             }
@@ -1401,8 +1364,6 @@ static int pdf_page_rotate(const char* page_obj) {
     return r;
 }
 
-/* Page /Rotate baked into the initial CTM so all rendering (text, paths,
-   images, collected text positions) shares one consistent transform. */
 static void pdf_page_base_ctm(const char* page_obj, double p_w, double p_h, double* b) {
     if (!b) return;
     b[0] = 1; b[1] = 0; b[2] = 0; b[3] = 1; b[4] = 0; b[5] = 0;
@@ -1479,8 +1440,6 @@ static void pdf_font_info_from_obj(PdfDoc* doc, int obj_id, int* bold) {
     if (strstr(name, "Bold")) *bold = 1;
 }
 
-/* Collect the object ids of a page's content stream(s), /Contents either as a
-   single indirect reference or an array of them. */
 static int pdf_get_content_ids(const char* page_obj, int* ids, int max) {
     if (!page_obj || !ids || max <= 0) return 0;
     const char* contents = strstr(page_obj, "/Contents");
@@ -1504,10 +1463,6 @@ static int pdf_get_content_ids(const char* page_obj, int* ids, int max) {
     return n;
 }
 
-/* ---------- text output / collection ---------- */
-
-/* Follow /DescendantFonts -> /FontDescriptor -> /FontFile2 and return the
-   object id of the embedded font program (0 when not embedded). */
 static int pdf_font_file2_id(PdfDoc* doc, int font_obj_id) {
     if (!doc || font_obj_id <= 0) return 0;
     const char* obj = pdf_get_object_data(doc, font_obj_id);
@@ -1554,7 +1509,6 @@ static PdfEmbeddedFont* pdf_find_embedded_font(PdfDoc* doc, int ff2_obj_id) {
     return NULL;
 }
 
-/* Parse up to max_units UTF-16BE code units from a hex string <...>. */
 static int pdf_hex_to_units(const char* s, const char* end, unsigned short* out, int max_units) {
     int n = 0;
     const char* p = s;
@@ -1570,7 +1524,6 @@ static int pdf_hex_to_units(const char* s, const char* end, unsigned short* out,
     return n;
 }
 
-/* Parse a font's /ToUnicode CMap into entries. Returns the entry count. */
 static int pdf_parse_touni(PdfDoc* doc, int font_obj_id, PdfToUniEntry* entries, int max) {
     if (!doc || font_obj_id <= 0 || !entries || max <= 0) return 0;
     const char* obj = pdf_get_object_data(doc, font_obj_id);
@@ -1593,7 +1546,6 @@ static int pdf_parse_touni(PdfDoc* doc, int font_obj_id, PdfToUniEntry* entries,
     const char* dend = data + len;
     const char* p = data;
 
-    /* beginbfchar blocks: <code> <utf16be> */
     while (count < max && (p = strstr(p, "beginbfchar")) != NULL) {
         p += 11;
         const char* end = strstr(p, "endbfchar");
@@ -1623,7 +1575,6 @@ static int pdf_parse_touni(PdfDoc* doc, int font_obj_id, PdfToUniEntry* entries,
         p = (end + 9 <= dend) ? end + 9 : dend;
     }
 
-    /* beginbfrange blocks: <lo> <hi> <base> or <lo> <hi> [<u1> <u2> ...] */
     p = data;
     while (count < max && (p = strstr(p, "beginbfrange")) != NULL) {
         p += 12;
@@ -1743,7 +1694,6 @@ static int pdf_utf16_to_utf8(const unsigned short* u, int n, char* out, int out_
     return o;
 }
 
-/* Approximate GDI-only alpha: blend a color toward white by opacity. */
 static COLORREF pdf_color_alpha(COLORREF c, double a) {
     if (a < 0.0) a = 0.0;
     if (a > 1.0) a = 1.0;
@@ -1756,8 +1706,6 @@ static COLORREF pdf_color_alpha(COLORREF c, double a) {
     return RGB(r, g, b);
 }
 
-/* Advance width of a string in text-space units for the embedded font
-   (stbtt metrics are font units; ScaleForMappingEmToPixels(1) = 1/upem). */
 static double pdf_embedded_text_width(const PdfGState* gs, const char* s, int len) {
     const PdfEmbeddedFont* ef = (const PdfEmbeddedFont*)gs->embedded;
     if (!ef || !ef->is_loaded || !s || len <= 0 || gs->font_size <= 0) return 0.0;
@@ -1783,7 +1731,6 @@ static double pdf_embedded_text_width(const PdfGState* gs, const char* s, int le
     return units * gs->font_size * (double)inv_upem;
 }
 
-/* Map a /BaseFont name (with subset prefix stripped) to a Windows font. */
 static void pdf_font_face_name(const char* obj_data, char* out, int out_max) {
     if (!out || out_max <= 0) return;
     out[0] = '\0';
@@ -1800,7 +1747,7 @@ static void pdf_font_face_name(const char* obj_data, char* out, int out_max) {
         name[n++] = *bf++;
     }
     name[n] = '\0';
-    if (n >= 7 && name[6] == '+') memmove(name, name + 7, (size_t)(n - 6)); /* subset prefix */
+    if (n >= 7 && name[6] == '+') memmove(name, name + 7, (size_t)(n - 6));
     if (strstr(name, "Times")) {
         snprintf(out, (size_t)out_max, "Times New Roman");
     } else if (strstr(name, "Courier")) {
@@ -1814,8 +1761,6 @@ static void pdf_font_face_name(const char* obj_data, char* out, int out_max) {
     }
 }
 
-/* Render 2-byte CID glyphs with the embedded TrueType font via stb_truetype,
-   compositing each glyph bitmap with per-pixel alpha. */
 static void pdf_draw_glyphs(PdfRendCtx* ctx, PdfEmbeddedFont* ef, const char* s, int len,
                             double em_px, double alpha, int dx, int dy, COLORREF col) {
     if (!ctx->hdc || !ef || !ef->is_loaded || !s || len < 2) return;
@@ -1899,7 +1844,6 @@ static void pdf_collect_text(PdfRendCtx* ctx, const PdfGState* gs, const char* s
     char text[256];
     int n = 0;
     if (gs->two_byte) {
-        /* Map 2-byte CIDs to Unicode through the font's ToUnicode CMap. */
         unsigned short units[512];
         int nu = 0, i;
         for (i = 0; i + 1 < len && nu < 512; i += 2) {
@@ -1910,7 +1854,7 @@ static void pdf_collect_text(PdfRendCtx* ctx, const PdfGState* gs, const char* s
                 int k;
                 for (k = 0; k < m; k++) units[nu++] = u[k];
             } else if (nu < 512) {
-                units[nu++] = 0x20;     /* unmapped code: emit a space */
+                units[nu++] = 0x20;
             }
         }
         n = pdf_utf16_to_utf8(units, nu, text, (int)sizeof(text));
@@ -1938,9 +1882,6 @@ static double pdf_draw_text(PdfRendCtx* ctx, const PdfGState* gs, const char* s,
     }
     if (!ctx->hdc) return 0.0;
 
-    /* Text render mode: 3 (invisible) and 7 (clip-only) draw nothing but
-       still advance; stroking modes (1/5/6) are approximated by drawing in
-       the stroke color (GDI cannot stroke glyph outlines directly). */
     int tr_visible = (gs->tr != 3 && gs->tr != 7);
     int tr_stroke = (gs->tr == 1 || gs->tr == 5 || gs->tr == 6);
 
@@ -1949,8 +1890,6 @@ static double pdf_draw_text(PdfRendCtx* ctx, const PdfGState* gs, const char* s,
     int dx = (int)(ctx->dev_x + ux * ctx->scale_x + 0.5);
     int dy = (int)(ctx->dev_y + ctx->dev_h - uy * ctx->scale_y + 0.5);
 
-    /* Effective size in device pixels: Tf size scaled by the text matrix,
-       the CTM, and the page-to-device scale. */
     double tm_det = gs->tm[0] * gs->tm[3] - gs->tm[1] * gs->tm[2];
     double ctm_det = gs->ctm[0] * gs->ctm[3] - gs->ctm[1] * gs->ctm[2];
     if (tm_det < 0) tm_det = -tm_det;
@@ -1962,8 +1901,6 @@ static double pdf_draw_text(PdfRendCtx* ctx, const PdfGState* gs, const char* s,
     if (h < 4) h = 4;
     if (h > 400) h = 400;
 
-    /* Preferred path: the font program is embedded, so render the real
-       glyph outlines with stb_truetype (correct for Type0/CID fonts). */
     if (gs->embedded && gs->two_byte && em_px >= 1.0 && em_px <= 500.0) {
         if (tr_visible) {
             COLORREF col = pdf_color_to_ref(tr_stroke ? gs->stroke : gs->fill);
@@ -1973,7 +1910,6 @@ static double pdf_draw_text(PdfRendCtx* ctx, const PdfGState* gs, const char* s,
         return pdf_embedded_text_width(gs, s, len);
     }
 
-    /* Fallback: system font, CIDs mapped through ToUnicode to ANSI. */
     const char* out = s;
     int out_len = len;
     char conv[512];
@@ -2037,14 +1973,11 @@ static double pdf_draw_text(PdfRendCtx* ctx, const PdfGState* gs, const char* s,
     SelectObject(ctx->hdc, old_f);
     DeleteObject(font);
 
-    /* Convert the device-pixel advance back to text-space units. */
     double ctm_s = sqrt(fabs(gs->ctm[0] * gs->ctm[3] - gs->ctm[1] * gs->ctm[2]));
     if (ctm_s < 1e-6) ctm_s = 1.0;
     if (ctx->scale_x <= 0) return 0.0;
     return adv_px / (ctx->scale_x * ctm_s);
 }
-
-/* ---------- path painting ---------- */
 
 static void pdf_path_add_point(PdfPath* path, const double* ctm, double x, double y) {
     if (path->count >= PDF_MAX_PATH_PTS) return;
@@ -2084,8 +2017,6 @@ static void pdf_paint_path(PdfRendCtx* ctx, const PdfGState* gs, const PdfPath* 
     }
 }
 
-/* ---------- XObject images ---------- */
-
 static int pdf_img_sample(const unsigned char* row, size_t bit_off, int bpc) {
     int v = 0, b;
     for (b = 0; b < bpc; b++) {
@@ -2095,7 +2026,6 @@ static int pdf_img_sample(const unsigned char* row, size_t bit_off, int bpc) {
     return v;
 }
 
-/* Load a /SMask (soft mask) image as an 8-bit alpha plane. */
 static unsigned char* pdf_load_smask(PdfDoc* doc, const char* xobj, int* out_w, int* out_h) {
     *out_w = 0;
     *out_h = 0;
@@ -2108,7 +2038,7 @@ static unsigned char* pdf_load_smask(PdfDoc* doc, const char* xobj, int* out_w, 
     if (!sobj) return NULL;
     char* sd = NULL;
     size_t sl = 0;
-    pdf_extract_stream(sobj, &sd, &sl);   /* inflates when /FlateDecode */
+    pdf_extract_stream(sobj, &sd, &sl);
     if (!sd) return NULL;
     int w = 0, h = 0, bpc = 8;
     const char* k = strstr(sobj, "/Width");
@@ -2146,9 +2076,6 @@ static unsigned char* pdf_load_smask(PdfDoc* doc, const char* xobj, int* out_w, 
     return alpha;
 }
 
-/* Decode raw (already-inflated) image samples into a malloc'd RGBA buffer.
-   Supports 1/2/4/8 bits per component, Gray/RGB/CMYK and an optional
-   RGB palette (for /Indexed color spaces). Returns NULL on failure. */
 static unsigned char* pdf_decode_image_samples(const unsigned char* data, size_t len,
                                                int w, int h, int bpc, int ncomp,
                                                int indexed,
@@ -2189,7 +2116,7 @@ static unsigned char* pdf_decode_image_samples(const unsigned char* data, size_t
                 r = (unsigned char)(comp[0] * 255 / maxv);
                 g = (unsigned char)(comp[1] * 255 / maxv);
                 b = (unsigned char)(comp[2] * 255 / maxv);
-            } else {                       /* DeviceCMYK */
+            } else {
                 double c_ = 1.0 - comp[0] / (double)maxv;
                 double m_ = 1.0 - comp[1] / (double)maxv;
                 double y_ = 1.0 - comp[2] / (double)maxv;
@@ -2208,7 +2135,6 @@ static unsigned char* pdf_decode_image_samples(const unsigned char* data, size_t
     return rgba;
 }
 
-/* Blit an RGBA image (malloc'd; ownership taken) through the current CTM. */
 static void pdf_blit_image(PdfRendCtx* ctx, const PdfGState* gs,
                            unsigned char* rgba, int iw, int ih) {
     if (!ctx->hdc || !rgba || iw <= 0 || ih <= 0) {
@@ -2216,7 +2142,6 @@ static void pdf_blit_image(PdfRendCtx* ctx, const PdfGState* gs,
         return;
     }
 
-    /* Map the image's unit square through the CTM to find the target rect. */
     double cxs[4] = { 0.0, 1.0, 1.0, 0.0 }, cys[4] = { 0.0, 0.0, 1.0, 1.0 };
     double minx = 1e18, miny = 1e18, maxx = -1e18, maxy = -1e18;
     int i;
@@ -2311,7 +2236,6 @@ static void pdf_draw_image_object(PdfRendCtx* ctx, const PdfGState* gs, const ch
     unsigned char* pixels = stbi_load_from_memory((const unsigned char*)img_stream,
                                                   (int)img_len, &iw, &ih, &ic, 4);
     if (pixels) {
-        /* Copy to a malloc'd buffer so ownership is uniform. */
         rgba = (unsigned char*)malloc((size_t)iw * (size_t)ih * 4 + 1);
         if (rgba) memcpy(rgba, pixels, (size_t)iw * (size_t)ih * 4);
         stbi_image_free(pixels);
@@ -2320,7 +2244,6 @@ static void pdf_draw_image_object(PdfRendCtx* ctx, const PdfGState* gs, const ch
             return;
         }
     } else if (strstr(xobj, "/FlateDecode") || strstr(xobj, "/Flate")) {
-        /* Raw sample data: pdf_extract_stream already inflated the stream. */
         int w = 0, h = 0, bpc = 8, ncomp = 0;
         const char* k = strstr(xobj, "/Width");
         if (k) w = atoi(k + 6);
@@ -2359,7 +2282,7 @@ static void pdf_draw_image_object(PdfRendCtx* ctx, const PdfGState* gs, const ch
                 ncomp = 1;
                 const char* q = cs + 9;
                 int tok;
-                for (tok = 0; tok < 2; tok++) {       /* skip base name + hival */
+                for (tok = 0; tok < 2; tok++) {
                     while (*q && (*q == ' ' || *q == '\n' || *q == '\r' || *q == '\t' || *q == '[')) q++;
                     while (*q && *q != ' ' && *q != '\n' && *q != '\r' && *q != ']' && *q != '>') q++;
                 }
@@ -2407,7 +2330,6 @@ static void pdf_draw_image_object(PdfRendCtx* ctx, const PdfGState* gs, const ch
         return;
     }
 
-    /* /SMask replaces the alpha plane (nearest-neighbour resample). */
     {
         int sw = 0, sh = 0;
         unsigned char* alpha = pdf_load_smask(ctx->doc, xobj, &sw, &sh);
@@ -2427,17 +2349,12 @@ static void pdf_draw_image_object(PdfRendCtx* ctx, const PdfGState* gs, const ch
     pdf_blit_image(ctx, gs, rgba, iw, ih);
 }
 
-/* ---------- operator dispatch ---------- */
-
 static void pdf_exec_op(PdfRendCtx* ctx, PdfInterp* in, const char* op, int depth) {
     PdfGState* gs = &in->gs[in->gs_top];
     PdfOperand* ops = in->ops;
     int nops = in->nops;
 
     if (!strcmp(op, "q")) {
-        /* Save the DC unconditionally so clipping set inside one content
-           stream (e.g. "q ... re W* n") is still undone by a Q in a later
-           stream of the same page. */
         if (ctx->hdc) SaveDC(ctx->hdc);
         if (in->gs_top < PDF_GSTATE_STACK - 1) {
             in->gs[in->gs_top + 1] = in->gs[in->gs_top];
@@ -2540,7 +2457,6 @@ static void pdf_exec_op(PdfRendCtx* ctx, PdfInterp* in, const char* op, int dept
         if (nops >= 1 && ops[nops - 1].num != 0.0) gs->tz = ops[nops - 1].num;
     } else if (!strcmp(op, "J") || !strcmp(op, "j") || !strcmp(op, "M") || !strcmp(op, "ri") ||
                !strcmp(op, "i") || !strcmp(op, "Ts")) {
-        /* accepted and ignored */
     } else if (!strcmp(op, "m")) {
         if (nops >= 2) {
             in->path.closed = 0;
@@ -2561,7 +2477,7 @@ static void pdf_exec_op(PdfRendCtx* ctx, PdfInterp* in, const char* op, int dept
             double x3 = ops[nops - 2].num, y3 = ops[nops - 1].num;
             double x0 = in->last_x, y0 = in->last_y;
             int step;
-            for (step = 1; step <= 8; step++) {          /* sample the Bezier */
+            for (step = 1; step <= 8; step++) {
                 double t = step / 8.0, mt = 1.0 - t;
                 double bx = mt * mt * mt * x0 + 3.0 * mt * mt * t * x1 + 3.0 * mt * t * t * x2 + t * t * t * x3;
                 double by = mt * mt * mt * y0 + 3.0 * mt * mt * t * y1 + 3.0 * mt * t * t * y2 + t * t * t * y3;
@@ -2574,7 +2490,7 @@ static void pdf_exec_op(PdfRendCtx* ctx, PdfInterp* in, const char* op, int dept
         if (nops >= 4) {
             double x2 = ops[nops - 4].num, y2 = ops[nops - 3].num;
             double x3 = ops[nops - 2].num, y3 = ops[nops - 1].num;
-            double x0 = in->last_x, y0 = in->last_y;   /* first control = current point */
+            double x0 = in->last_x, y0 = in->last_y;
             int step;
             for (step = 1; step <= 8; step++) {
                 double t = step / 8.0, mt = 1.0 - t;
@@ -2618,9 +2534,6 @@ static void pdf_exec_op(PdfRendCtx* ctx, PdfInterp* in, const char* op, int dept
     } else if (!strcmp(op, "n")) {
         in->path.count = 0;
     } else if (!strcmp(op, "W") || !strcmp(op, "W*")) {
-        /* Support axis-aligned rectangular clips ("re W* n"), which is what
-           nearly all generated PDFs emit. The q/Q pair around it restores the
-           clip via SaveDC/RestoreDC. Non-rectangular clips are ignored. */
         if (ctx->hdc && in->path.count == 4) {
             double minx = 1e18, miny = 1e18, maxx = -1e18, maxy = -1e18;
             int i, axis = 1;
@@ -2642,8 +2555,6 @@ static void pdf_exec_op(PdfRendCtx* ctx, PdfInterp* in, const char* op, int dept
                 if (r > l && b > t) IntersectClipRect(ctx->hdc, l, t, r, b);
             }
         } else if (ctx->hdc && in->path.count >= 3) {
-            /* Non-rectangular clip: intersect with a polygon region built
-               from the (already CTM-transformed) path points. */
             POINT cpts[64];
             int cn = in->path.count < 64 ? in->path.count : 64;
             int i;
@@ -2662,7 +2573,6 @@ static void pdf_exec_op(PdfRendCtx* ctx, PdfInterp* in, const char* op, int dept
         gs->tm[0] = gs->tm[3] = 1.0;
         memcpy(gs->tlm, gs->tm, sizeof(gs->tm));
     } else if (!strcmp(op, "ET")) {
-        /* nothing to do */
     } else if (!strcmp(op, "Tf")) {
         if (nops >= 2) {
             gs->font_size = ops[nops - 1].num;
@@ -2692,7 +2602,6 @@ static void pdf_exec_op(PdfRendCtx* ctx, PdfInterp* in, const char* op, int dept
         }
     } else if (!strcmp(op, "Td")) {
         if (nops >= 2) {
-            /* Td/TD/T* move the line matrix, then Tm := Tlm (PDF spec). */
             gs->tlm[4] += ops[nops - 2].num;
             gs->tlm[5] += ops[nops - 1].num;
             memcpy(gs->tm, gs->tlm, sizeof(gs->tm));
@@ -2721,12 +2630,12 @@ static void pdf_exec_op(PdfRendCtx* ctx, PdfInterp* in, const char* op, int dept
         gs->tlm[5] -= gs->tl;
         memcpy(gs->tm, gs->tlm, sizeof(gs->tm));
     } else if (!strcmp(op, "Tj") || !strcmp(op, "'") || !strcmp(op, "\"")) {
-        if (op[0] != 'T') {                             /* ' and " imply T* */
+        if (op[0] != 'T') {
             gs->tlm[4] = 0.0;
             gs->tlm[5] -= gs->tl;
             memcpy(gs->tm, gs->tlm, sizeof(gs->tm));
         }
-        if (op[0] == '"' && nops >= 3) {                /* " aw ac string */
+        if (op[0] == '"' && nops >= 3) {
             gs->tw = ops[nops - 3].num;
             gs->tc = ops[nops - 2].num;
         }
@@ -2761,7 +2670,6 @@ static void pdf_exec_op(PdfRendCtx* ctx, PdfInterp* in, const char* op, int dept
                 }
                 gs->tm[4] += adv * (gs->tz / 100.0);
             } else if (in->ops[i].type == PDF_OPND_NUM) {
-                /* kerning adjustment in thousandths of em (negative = left) */
                 gs->tm[4] -= in->ops[i].num / 1000.0 * gs->font_size * (gs->tz / 100.0);
             }
         }
@@ -2775,14 +2683,12 @@ static void pdf_exec_op(PdfRendCtx* ctx, PdfInterp* in, const char* op, int dept
                         strstr(xobj, "/DCTDecode")) {
                         pdf_draw_image_object(ctx, gs, xobj);
                     } else if (strstr(xobj, "/Subtype /Form") || strstr(xobj, "/BBox")) {
-                        /* Forms execute with an implicit q/Q and their own resources. */
                         if (in->gs_top < PDF_GSTATE_STACK - 1) {
                             in->gs[in->gs_top + 1] = in->gs[in->gs_top];
                             in->gs_top++;
                         }
                         if (ctx->hdc) SaveDC(ctx->hdc);
                         {
-                            /* /Matrix maps form space into the current CTM. */
                             const char* mtx = strstr(xobj, "/Matrix");
                             if (mtx) {
                                 const char* lb = strchr(mtx, '[');
@@ -2798,7 +2704,6 @@ static void pdf_exec_op(PdfRendCtx* ctx, PdfInterp* in, const char* op, int dept
                                     }
                                 }
                             }
-                            /* /BBox clips the form's output. */
                             const char* bb = strstr(xobj, "/BBox");
                             if (bb && ctx->hdc) {
                                 const char* lb = strchr(bb, '[');
@@ -2852,19 +2757,14 @@ static void pdf_exec_op(PdfRendCtx* ctx, PdfInterp* in, const char* op, int dept
             }
         }
     }
-    /* unknown operators are ignored */
 }
 
-/* Decode one inline-image filter's payload into raw sample bytes.
-   Supports DCTDecode (pass-through for stb_image), ASCIIHexDecode and
-   FlateDecode; anything else is passed through untouched. */
 static char* pdf_inline_filter_data(const char* filters, const char* data, size_t len,
                                     size_t* out_len) {
     *out_len = 0;
     if (!data || len == 0) return NULL;
     if (filters && (strstr(filters, "DCT") || strstr(filters, "JPX") ||
                     strstr(filters, "JBIG"))) {
-        /* Encoded image formats: hand the bytes to stb_image as-is. */
         char* copy = (char*)malloc(len + 1);
         if (copy) {
             memcpy(copy, data, len);
@@ -2881,12 +2781,7 @@ static char* pdf_inline_filter_data(const char* filters, const char* data, size_
         while (p < data + len) {
             int v = pdf_hex_val(*p);
             p++;
-            if (v < 0) {
-                if (*p == '>' || o > 0) {
-                    /* '>' ends the data; other whitespace is skipped */
-                }
-                continue;
-            }
+            if (v < 0) continue;
             if (hi < 0) {
                 hi = v;
             } else {
@@ -2899,7 +2794,6 @@ static char* pdf_inline_filter_data(const char* filters, const char* data, size_
         return out;
     }
     if (!filters || strstr(filters, "FlateDecode") || strstr(filters, "Fl")) {
-        /* Default per spec is actually raw; only inflate when Flate named. */
         if (filters && (strstr(filters, "FlateDecode") || strstr(filters, "Fl"))) {
             size_t uncomp_len = 0;
             void* uncomp = tinfl_decompress_mem_to_heap(data, len, &uncomp_len, 0);
@@ -2914,7 +2808,6 @@ static char* pdf_inline_filter_data(const char* filters, const char* data, size_
             return NULL;
         }
     }
-    /* No filter (or unsupported single filter): raw copy. */
     {
         char* copy = (char*)malloc(len + 1);
         if (copy) {
@@ -2925,8 +2818,6 @@ static char* pdf_inline_filter_data(const char* filters, const char* data, size_
     }
 }
 
-/* Render an inline image (BI ... ID <binary> EI). Parses the image dictionary
-   with the normal scanner, decodes the data and blits it through the CTM. */
 static void pdf_draw_inline_image(PdfRendCtx* ctx, PdfGState* gs, PdfScanner* sc) {
     if (!ctx->hdc) return;
 
@@ -2943,10 +2834,9 @@ static void pdf_draw_inline_image(PdfRendCtx* ctx, PdfGState* gs, PdfScanner* sc
         if (tok == PDF_TOK_OP) {
             if (!strcmp(bopname, "ID") || !strcmp(bopname, "EI")) break;
             if (bopname[0] == '\0') continue;
-            break;                       /* unexpected operator: malformed */
+            break;
         }
         if (tok == PDF_TOK_ARR_OPEN) {
-            /* Array value (e.g. [/FlateDecode] or [/Indexed /DeviceRGB ...]). */
             char first_name[32] = "";
             for (;;) {
                 PdfOperand aop;
@@ -2958,11 +2848,9 @@ static void pdf_draw_inline_image(PdfRendCtx* ctx, PdfGState* gs, PdfScanner* sc
                     snprintf(first_name, sizeof(first_name), "%s", aop.str);
                 }
             }
-            if (is_key) {
-                /* key with no value; ignore */
-            } else if (!strcmp(cur_key, "F") && first_name[0]) {
+            if (!is_key && !strcmp(cur_key, "F") && first_name[0]) {
                 snprintf(filters, sizeof(filters), "%s", first_name);
-            } else if (!strcmp(cur_key, "CS") && first_name[0]) {
+            } else if (!is_key && !strcmp(cur_key, "CS") && first_name[0]) {
                 snprintf(filters + strlen(filters), sizeof(filters) - strlen(filters),
                          "|CS:%s", first_name);
             }
@@ -2971,7 +2859,7 @@ static void pdf_draw_inline_image(PdfRendCtx* ctx, PdfGState* gs, PdfScanner* sc
             continue;
         }
         if (tok != PDF_TOK_NAME && tok != PDF_TOK_NUM && tok != PDF_TOK_STR) {
-            break;                       /* EOF or unhandled token */
+            break;
         }
         if (is_key) {
             if (tok == PDF_TOK_NAME) {
@@ -2992,14 +2880,11 @@ static void pdf_draw_inline_image(PdfRendCtx* ctx, PdfGState* gs, PdfScanner* sc
                 snprintf(filters + strlen(filters), sizeof(filters) - strlen(filters),
                          "|CS:%s", bop.str);
             }
-            /* IM (image mask), D (decode), DP: accepted and ignored */
         }
         is_key = !is_key;
     }
     if (iw <= 0 || ih <= 0 || iw > 8192 || ih > 8192) return;
 
-    /* Data starts after ID plus a single separator byte (spec: one character,
-     * usually EOL, is not part of the image data); it ends at the "EI" token. */
     const char* dstart = sc->p;
     if (dstart < sc->end &&
         (*dstart == '\r' || *dstart == '\n' || *dstart == ' ' ||
@@ -3041,7 +2926,6 @@ static void pdf_draw_inline_image(PdfRendCtx* ctx, PdfGState* gs, PdfScanner* sc
         }
     }
     if (!rgba) {
-        /* Map the CS name to component count (abbreviated inline names). */
         if (strstr(filters, "CS:G") || strstr(filters, "DeviceGray")) n = 1;
         else if (strstr(filters, "CS:CMYK") || strstr(filters, "DeviceCMYK")) n = 4;
         else if (strstr(filters, "CS:RGB") || strstr(filters, "DeviceRGB")) n = 3;
@@ -3054,8 +2938,6 @@ static void pdf_draw_inline_image(PdfRendCtx* ctx, PdfGState* gs, PdfScanner* sc
     if (rgba) pdf_blit_image(ctx, gs, rgba, iw, ih);
 }
 
-
-/* ---------- scanner ---------- */
 static void pdf_interpret_stream(PdfRendCtx* ctx, const char* data, size_t len, int depth) {
     if (!ctx || !data || len == 0 || depth > 8) return;
 
@@ -3403,6 +3285,37 @@ int pdf_search_text(PdfDoc* doc, const char* query, int direction) {
     return -1;
 }
 
+
+/* Page size in points exactly as pdf_render_page() computes it:
+   doc->page_width/height, overridden by the page's /MediaBox when present.
+   Annotations are mapped with scX = dest_w / p_w, scY = dest_h / p_h, so any
+   hit-testing code MUST get p_w/p_h from here to stay in sync with what is
+   drawn (works on all page sizes, not just US Letter). */
+static void pdf_page_media_size(PdfDoc* doc, int page_idx, double* out_w, double* out_h) {
+    double p_w = doc && doc->page_width  > 0 ? doc->page_width  : 612.0;
+    double p_h = doc && doc->page_height > 0 ? doc->page_height : 792.0;
+    if (doc && page_idx >= 0 && page_idx < doc->page_count && page_idx < PDF_MAX_PAGES) {
+        const char* page_obj = pdf_get_object_data(doc, doc->page_obj_ids[page_idx]);
+        if (page_obj) {
+            const char* mediabox = strstr(page_obj, "/MediaBox");
+            if (mediabox) {
+                mediabox = strchr(mediabox, '[');
+                if (mediabox) {
+                    double mb[4] = { 0.0, 0.0, 0.0, 0.0 };
+                    if (sscanf(mediabox, "[%lf %lf %lf %lf", &mb[0], &mb[1], &mb[2], &mb[3]) == 4) {
+                        double w = mb[2] - mb[0];
+                        double h = mb[3] - mb[1];
+                        if (w > 0) p_w = w;
+                        if (h > 0) p_h = h;
+                    }
+                }
+            }
+        }
+    }
+    if (out_w) *out_w = p_w;
+    if (out_h) *out_h = p_h;
+}
+
 void pdf_render_page(HDC hdc, PdfDoc* doc, int page_idx, int x, int y, int width, int height) {
     if (!hdc || !doc || doc->page_count <= 0) return;
     if (page_idx < 0 || page_idx >= doc->page_count || page_idx >= PDF_MAX_PAGES) return;
@@ -3423,22 +3336,8 @@ void pdf_render_page(HDC hdc, PdfDoc* doc, int page_idx, int x, int y, int width
     const char* page_obj = pdf_get_object_data(doc, page_id);
     if (!page_obj) return;
 
-    const char* mediabox = strstr(page_obj, "/MediaBox");
-    double p_w = doc->page_width, p_h = doc->page_height;
-    if (mediabox) {
-        mediabox = strchr(mediabox, '[');
-        if (mediabox) {
-            double mb[4] = { 0.0, 0.0, 0.0, 0.0 };
-            if (sscanf(mediabox, "[%lf %lf %lf %lf", &mb[0], &mb[1], &mb[2], &mb[3]) == 4) {
-                p_w = mb[2] - mb[0];
-                p_h = mb[3] - mb[1];
-            }
-            if (p_w <= 0) p_w = doc->page_width;
-            if (p_h <= 0) p_h = doc->page_height;
-            if (p_w <= 0) p_w = 612.0;
-            if (p_h <= 0) p_h = 792.0;
-        }
-    }
+    double p_w = 0.0, p_h = 0.0;
+    pdf_page_media_size(doc, page_idx, &p_w, &p_h);
 
     double scale_x = (double)width / p_w;
     double scale_y = (double)height / p_h;
@@ -3515,7 +3414,7 @@ void pdf_render_page(HDC hdc, PdfDoc* doc, int page_idx, int x, int y, int width
     // Sidecar PNG Overlay Integration
     char sidecar_path[300];
     snprintf(sidecar_path, sizeof(sidecar_path), "%s.%d.png", doc->filepath, page_idx + 1);
-    
+
     int sw, sh, sc;
     unsigned char* sidecar_pixels = stbi_load(sidecar_path, &sw, &sh, &sc, 4);
     if (sidecar_pixels) {
@@ -3866,9 +3765,6 @@ PdfAnnShape* pdf_ann_begin_ink(PdfDoc* doc, int page_idx, COLORREF color, int st
     return s;
 }
 
-/* Persists one page's ink strokes to the sidecar file the built-in loader
-   reads on open (<pdfpath>.<page#>), in the syntax pdf_load_page_annotations
-   parses (one case block, CreatePen + POINT/Polyline per stroke). */
 int pdf_ann_save_page(PdfDoc* doc, int page_idx) {
     if (!doc || !doc->filepath[0] || page_idx < 0 || page_idx >= doc->page_count ||
         page_idx >= PDF_MAX_PAGES) return 0;
@@ -3878,28 +3774,41 @@ int pdf_ann_save_page(PdfDoc* doc, int page_idx) {
     FILE* f = fopen(path, "wb");
     if (!f) return 0;
     fputs("case 1:\n{\n", f);
-    int budget = 55000;                   /* loader ignores sidecars above 60000 bytes */
+    int budget = 55000;
     for (int i = 0; i < ann->shape_count; i++) {
         PdfAnnShape* s = &ann->shapes[i];
-        if (s->type != 2 || s->ptCount < 1) continue;   /* only ink strokes are written back */
-        int n = s->ptCount < PDF_ANN_MAX_POINTS ? s->ptCount : PDF_ANN_MAX_POINTS;
-        int need = n * 24 + 96;
-        if (need > budget) break;
-        budget -= need;
-        fprintf(f, "  CreatePen(PS_SOLID, %d, RGB(%d,%d,%d));\n",
-                s->strokeWidth > 0 ? s->strokeWidth : 1,
-                (int)GetRValue(s->stroke), (int)GetGValue(s->stroke), (int)GetBValue(s->stroke));
-        fputs("  POINT pts[] = { ", f);
-        for (int j = 0; j < n; j++) {
-            fprintf(f, "%sPT(%.2f,%.2f)", j ? ", " : "", s->ptsX[j], s->ptsY[j]);
+        if (s->ptCount < 1) continue;
+        if (s->type == 2) {
+            int n = s->ptCount < PDF_ANN_MAX_POINTS ? s->ptCount : PDF_ANN_MAX_POINTS;
+            int need = n * 24 + 96;
+            if (need > budget) break;
+            budget -= need;
+            fprintf(f, "  CreatePen(PS_SOLID, %d, RGB(%d,%d,%d));\n",
+                    s->strokeWidth > 0 ? s->strokeWidth : 1,
+                    (int)GetRValue(s->stroke), (int)GetGValue(s->stroke), (int)GetBValue(s->stroke));
+            fputs("  POINT pts[] = { ", f);
+            for (int j = 0; j < n; j++) {
+                fprintf(f, "%sPT(%.2f,%.2f)", j ? ", " : "", s->ptsX[j], s->ptsY[j]);
+            }
+            fprintf(f, " };\n  Polyline(NULL, pts, %d);\n", n);
+        } else if (s->type == 4) {
+            char esc[256];
+            pdf_ann_escape_c_string(s->text, esc, (int)sizeof(esc));
+            const char* just = (s->useFill == 1) ? "C" : ((s->useFill == 2) ? "R" : "L");
+            int fsz = s->fontSize > 0 ? s->fontSize : 24;
+            int need = (int)strlen(esc) + 128;
+            if (need > budget) break;
+            budget -= need;
+            fprintf(f, "  CreatePen(PS_SOLID, 1, RGB(%d,%d,%d));\n",
+                    (int)GetRValue(s->stroke), (int)GetGValue(s->stroke), (int)GetBValue(s->stroke));
+            fprintf(f, "  TAG_TEXT(%.2f, %.2f, \"%s\", %s, %d, %.2f);\n",
+                    s->ptsX[0], s->ptsY[0], esc, just, fsz, s->rot);
         }
-        fprintf(f, " };\n  Polyline(NULL, pts, %d);\n", n);
     }
     fputs("}\nbreak;\n", f);
     fclose(f);
     return 1;
 }
-
 int pdf_ann_clear_page(PdfDoc* doc, int page_idx) {
     if (!doc || page_idx < 0 || page_idx >= doc->page_count || page_idx >= PDF_MAX_PAGES) return 0;
     PdfVectorAnnotation* ann = &doc->annotations[page_idx];
@@ -3915,6 +3824,36 @@ int pdf_ann_clear_page(PdfDoc* doc, int page_idx) {
         remove(path);
     }
     return 1;
+}
+
+PdfAnnShape* pdf_ann_begin_text(PdfDoc* doc, int page_idx, double x, double y,
+                                COLORREF color, const char* text, int font_size) {
+    if (!doc || page_idx < 0 || page_idx >= doc->page_count || page_idx >= PDF_MAX_PAGES) return NULL;
+    PdfVectorAnnotation* ann = &doc->annotations[page_idx];
+    if (!ann->shapes) {
+        ann->shapes = (PdfAnnShape*)calloc(PDF_ANN_MAX_SHAPES, sizeof(PdfAnnShape));
+        if (!ann->shapes) return NULL;
+        ann->page_idx = page_idx;
+        strcpy(ann->unitName, "mm");
+    }
+    if (ann->shape_count >= PDF_ANN_MAX_SHAPES) return NULL;
+    PdfAnnShape* s = &ann->shapes[ann->shape_count];
+    memset(s, 0, sizeof(PdfAnnShape));
+    s->type = 4;                          /* text */
+    s->stroke = color;
+    s->useStroke = 1;
+    s->useFill = 0;                       /* left justified */
+    s->fontSize = font_size > 0 ? font_size : 24;
+    s->rot = 0.0;
+    s->ptsX[0] = x;
+    s->ptsY[0] = y;
+    s->ptCount = 1;
+    if (text) {
+        strncpy(s->text, text, sizeof(s->text) - 1);
+        s->text[sizeof(s->text) - 1] = '\0';
+    }
+    ann->shape_count++;
+    return s;
 }
 
 int pdf_get_page_text_items(PdfDoc* doc, int page_idx, PdfTextItem* items, int max_items) {
