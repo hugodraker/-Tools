@@ -1,10 +1,15 @@
 /* ============================================================================
  *
  * PDF Viewer
- * Lightweight Win32 GDI PDF Viewer Shell with pdf.h Integration
+ * Lightweight Win32 GDI PDF Viewer with Sidecar Vector Annotations (make ListIndex=0 for fileopen dialogs, otherwise ListIndex=1)
+ * 
  * Compile:
- * gcc -Os -s -static -static-libgcc -o pdfviewer.exe pdfviewer.c miniz.c -lgdi32 -luser32 -lcomdlg32 -lmsimg32
- * g cc -g -O0 -static -static-libgcc -o pdfviewer.exe pdfviewer.c miniz.c -lgdi32 -luser32 -lcomdlg32 -lmsimg32
+ * gcc -Os -s -static -static-libgcc -mwindows -o pdfviewer.exe pdfviewer.c miniz.c -lgdi32 -luser32 -lcomdlg32 -lmsimg32 -lcomctl32
+ * g cc -Os -s -static -static-libgcc -o pdfviewer.exe pdfviewer.c miniz.c -lgdi32 -luser32 -lcomdlg32 -lmsimg32 -lcomctl32
+ * g cc -g -O0 -g -static -static-libgcc -o pdfviewer.exe pdfviewer.c miniz.c -lgdi32 -luser32 -lcomdlg32 -lmsimg32 -lcomctl32
+ * 
+ * 2026 HUGO
+ * 
  * THIS WORK IS NOT FIT FOR ANY FUNCTION OR PURPOSE, COMES WITH NO WARRANTY,
  * AND IS BEING RELEASED INTO THE PUBLIC DOMAIN.
  * ============================================================================ */
@@ -20,6 +25,7 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <commdlg.h>
+#include <commctrl.h>
 #endif
 #define MINIZ_IMPLEMENTATION
 #include "miniz.h"
@@ -35,7 +41,6 @@
 #define MIN(a, b)   ((a) < (b) ? (a) : (b))
 #define MAX(a, b)   ((a) > (b) ? (a) : (b))
 #define ROUND_TO_INT(v) ((int)((v) >= 0.0 ? ((v) + 0.5) : ((v) - 0.5)))
-
 #define INK_BLUE_IDX 1
 /* =========================================
    PDF DOCUMENT STATE (WRAPPING PdfDoc)
@@ -115,12 +120,18 @@ typedef struct {
 static PdfAnnText text_annots[MAX_TEXT_ANNOTS] = {0};
 static int num_text_annots = 0;
 
+#define MAX_COMMON_FILES 100
 /* ---- Annotation definitions (fed from pdfviewer.ini) ---- */
 #define MAX_ANN_DEFS 64
 typedef struct {
     char label[64];
     char call[256];
 } AnnDef;
+typedef struct {
+    char path[MAX_PATH];
+    char desc[128];
+    char date[32];      /* optional date from the ini; else file date */
+} CommonFile;
 static AnnDef ann_defs[MAX_ANN_DEFS];
 static int ann_def_count = 0;
 static int cur_ann_def = 0;
@@ -227,11 +238,18 @@ static WNDPROC oldEditProc;
 static HWND hCmbEdit, hCmbTSize, hBtnRotCCW, hBtnRotCW;
 
 
+static CommonFile common_files[MAX_COMMON_FILES];
+static int common_file_count = 0;
+static int ini_list_index = 0;     
+/* ListIndex=1: list window instead of browse dialog */
+static int ini_template_mode = 0;  
+/* TemplateMode=1: save a copy on open */
+static char ini_save_folder[MAX_PATH] = "";
 #define DBG_LOG(fmt, ...) do { \
     printf("[WNDPROC] " fmt "\n", ##__VA_ARGS__); \
     fflush(stdout); \
 } while (0)
-
+static PdfVectorAnnotation* ann_current_page(void);
 static void ann_combo_populate_with_ini(HWND hCb) {
     if (!hCb || !IsWindow(hCb)) return;
     SendMessageA(hCb, CB_RESETCONTENT, 0, 0);
@@ -249,6 +267,54 @@ static void ann_combo_populate_with_ini(HWND hCb) {
 
     SendMessageA(hCb, CB_SETCURSEL, TOOL_PAN, 0);
 }
+static void clear_all_overlay_text_annots(void) {
+    memset(text_annots, 0, sizeof(text_annots));
+    num_text_annots = 0;
+    sel_text = -1;
+}
+
+static void clear_page_all_annotations(int page) {
+    if (!current_doc.is_loaded || page < 0) return;
+
+    pdf_ann_clear_page(&current_doc.doc, page);
+    if (page < PDF_MAX_PAGES) {
+        current_doc.doc.annotations[page].shape_count = 0;
+        pdf_ann_save_page(&current_doc.doc, page);
+    }
+
+    int write_idx = 0;
+    for (int i = 0; i < num_text_annots; i++) {
+        if (!text_annots[i].valid) continue;
+        if (text_annots[i].page == page) continue;
+        if (write_idx != i) {
+            text_annots[write_idx] = text_annots[i];
+        }
+        write_idx++;
+    }
+    num_text_annots = write_idx;
+}
+static void format_hugo_window_title(const PdfDocument* doc, char* out, size_t out_sz) {
+    if (!out || out_sz == 0) return;
+    if (doc && doc->is_loaded && doc->filepath[0]) {
+        const char* slash = strrchr(doc->filepath, '\\');
+        const char* slash2 = strrchr(doc->filepath, '/');
+        if (slash2 > slash) slash = slash2;
+        const char* fname = slash ? slash + 1 : doc->filepath;
+        snprintf(out, out_sz, "HUGO PDF Viewer - %s", fname);
+    } else {
+        snprintf(out, out_sz, "HUGO PDF Viewer - Empty");
+    }
+}
+
+static void sync_current_page_size(void) {
+    if (!current_doc.is_loaded || current_doc.current_page < 0) return;
+    double w = current_doc.page_width > 0.0 ? current_doc.page_width : 612.0;
+    double h = current_doc.page_height > 0.0 ? current_doc.page_height : 792.0;
+    pdf_page_media_size(&current_doc.doc, current_doc.current_page, &w, &h);
+    if (w > 0.0) current_doc.page_width = w;
+    if (h > 0.0) current_doc.page_height = h;
+}
+
 static void set_ink_color_index(int idx) {
     if (idx < 0 || idx >= 5) idx = INK_BLUE_IDX;
     ink_color_idx = idx;
@@ -282,17 +348,23 @@ static void toggle_toolbar(HWND hwnd) {
 
 /* View geometry shared by painting, UI state and mouse mapping. */
 static void compute_view(double* scale_out, int* pw_out, int* ph_out, int* ox_out, int* oy_out) {
+    sync_current_page_size();
     double pw_doc = current_doc.page_width > 0 ? current_doc.page_width : 612.0;
     double ph_doc = current_doc.page_height > 0 ? current_doc.page_height : 792.0;
+    double avail_w = (double)(win_width - 40);
+    double avail_h = (double)(win_height - 40);
+    if (avail_w < 1.0) avail_w = 1.0;
+    if (avail_h < 1.0) avail_h = 1.0;
+
     double scale = custom_zoom;
     if (zoom_mode == ZOOM_FIT_PAGE) {
-        scale = min((double)(win_width - 40) / pw_doc, (double)(win_height - 40) / ph_doc);
+        scale = min(avail_w / pw_doc, avail_h / ph_doc);
     } else if (zoom_mode == ZOOM_FIT_WIDTH) {
-        scale = (double)(win_width - 40) / pw_doc;
+        scale = avail_w / pw_doc;
     }
     if (scale <= 0) scale = 0.1;
-    int pw = (int)(pw_doc * scale);
-    int ph = (int)(ph_doc * scale);
+    int pw = (int)(pw_doc * scale + 0.5);
+    int ph = (int)(ph_doc * scale + 0.5);
     if (pw < 1) pw = 1;
     if (ph < 1) ph = 1;
     *scale_out = scale;
@@ -316,7 +388,6 @@ static void screen_to_page(int sx, int sy, double* px, double* py) {
     *px = ax;
     *py = ay;
 }
-
 /* =========================================
    PDFVIEWER.INI HANDLING
    ========================================= */
@@ -448,6 +519,86 @@ static void font_size_combo_populate(HWND hCombo) {
     }
 }
 
+static const char* stristr(const char* hay, const char* needle) {
+    if (!hay || !needle || !needle[0]) return hay;
+    size_t nl = strlen(needle);
+    for (; *hay; hay++) {
+        size_t i = 0;
+        while (i < nl && tolower((unsigned char)hay[i]) == tolower((unsigned char)needle[i])) i++;
+        if (i == nl) return hay;
+    }
+    return NULL;
+}
+
+static int looks_like_path_token(const char* t) {
+    return t && (strchr(t, '\\') || strchr(t, '/') || strchr(t, ':') || strchr(t, '.'));
+}
+
+static void add_common_file(const char* path, const char* desc, const char* date) {
+    if (!path || !path[0] || common_file_count >= MAX_COMMON_FILES) return;
+    for (int i = 0; i < common_file_count; i++) {
+        if (_stricmp(common_files[i].path, path) == 0) {
+            if (desc && desc[0]) snprintf(common_files[i].desc, sizeof(common_files[i].desc), "%s", desc);
+            if (date && date[0]) snprintf(common_files[i].date, sizeof(common_files[i].date), "%s", date);
+            return;
+        }
+    }
+    snprintf(common_files[common_file_count].path, sizeof(common_files[common_file_count].path), "%s", path);
+    snprintf(common_files[common_file_count].desc, sizeof(common_files[common_file_count].desc), "%s", desc ? desc : "");
+    snprintf(common_files[common_file_count].date, sizeof(common_files[common_file_count].date), "%s", date ? date : "");
+    common_file_count++;
+}
+
+/* Parses one pipe-delimited line: path|desc[|date]|path|desc[|date]|...
+   A token is treated as a date when it does not look like a path. */
+static void parse_common_files_line(const char* val) {
+    if (!val) return;
+    char buf[2048];
+    snprintf(buf, sizeof(buf), "%s", val);
+    char* tok[256];
+    int n = 0;
+    char* p = buf;
+    while (n < 256) {
+        char* bar = strchr(p, '|');
+        if (bar) *bar = '\0';
+        char* t = ini_trim(p);
+        if (t && t[0]) tok[n++] = t;
+        if (!bar) break;
+        p = bar + 1;
+    }
+    int i = 0;
+    while (i + 1 < n) {
+        const char* path = tok[i];
+        const char* desc = tok[i + 1];
+        const char* date = NULL;
+        if (i + 2 < n && !looks_like_path_token(tok[i + 2])) {
+            date = tok[i + 2];
+            i += 3;
+        } else {
+            i += 2;
+        }
+        add_common_file(path, desc, date);
+    }
+}
+
+/* File date (local) as YYYY-MM-DD plus a yyyymmdd value for sorting. */
+static void file_date_string(const char* path, char* out, int out_sz, long* out_val) {
+    out[0] = '\0';
+    if (out_val) *out_val = 0;
+    if (!path || !path[0] || !out || out_sz <= 0) return;
+    WIN32_FILE_ATTRIBUTE_DATA fa;
+    if (!GetFileAttributesExA(path, GetFileExInfoStandard, &fa)) {
+        snprintf(out, (size_t)out_sz, "n/a");
+        return;
+    }
+    FILETIME lt;
+    SYSTEMTIME st;
+    FileTimeToLocalFileTime(&fa.ftLastWriteTime, &lt);
+    FileTimeToSystemTime(&lt, &st);
+    snprintf(out, (size_t)out_sz, "%04d-%02d-%02d", st.wYear, st.wMonth, st.wDay);
+    if (out_val) *out_val = (long)st.wYear * 10000L + (long)st.wMonth * 100L + (long)st.wDay;
+}
+
 static int load_ini_file(void) {
     char path[MAX_PATH] = {0};
     DBG_LOG("load_ini_file: get_ini_path...");
@@ -458,6 +609,10 @@ static int load_ini_file(void) {
     snprintf(last_ann_label, sizeof(last_ann_label), "Pan");
     ann_font_size = 14;
     ann_def_count = 0;
+    ini_list_index = 0;
+    ini_template_mode = 0;
+    ini_save_folder[0] = '\0';
+    common_file_count = 0;
     int have_annots = 0;
 
     if (!path[0]) {
@@ -475,7 +630,7 @@ static int load_ini_file(void) {
         return 0;
     }
 
-    char line[512];
+    char line[2048];
     char sect[32] = "";
     while (fgets(line, (int)sizeof(line), f)) {
         line[sizeof(line) - 1] = '\0';
@@ -509,12 +664,25 @@ static int load_ini_file(void) {
                 int fs = atoi(val);
                 if (fs >= 6 && fs <= 96) ann_font_size = fs;
             }
+            else if (!_stricmp(key, "ListIndex")) ini_list_index = atoi(val) ? 1 : 0;
+            else if (!_stricmp(key, "TemplateMode")) ini_template_mode = atoi(val) ? 1 : 0;
+            else if (!_stricmp(key, "SaveFolder"))
+                snprintf(ini_save_folder, sizeof(ini_save_folder), "%s", val);
         } else if (!_stricmp(sect, "Annotations")) {
             char* bar = strchr(s, '|');
             if (bar) {
                 *bar = '\0';
                 if (add_ann_def(s, bar + 1)) have_annots = 1;
             }
+        } else if (!_stricmp(sect, "CommonFiles")) {
+            /* Accepts "Files=path|desc|path|desc|" or bare pipe-delimited
+               lines; entries may be path|desc or path|desc|date triples. */
+            const char* val = s;
+            if (!_strnicmp(s, "Files", 5)) {
+                const char* eq = strchr(s, '=');
+                val = eq ? eq + 1 : s + 5;
+            }
+            parse_common_files_line(val);
         }
     }
     fclose(f);
@@ -523,10 +691,10 @@ static int load_ini_file(void) {
         DBG_LOG("load_ini_file: no annotations in INI, seeding defaults");
         ann_defs_set_defaults();
     }
-    DBG_LOG("load_ini_file: done have_annots=%d count=%d", have_annots, ann_def_count);
+    DBG_LOG("load_ini_file: done have_annots=%d count=%d common=%d",
+            have_annots, ann_def_count, common_file_count);
     return have_annots;
 }
-
 static void GetMonitorRectCompat(HMONITOR mon, RECT* rc) {
     MONITORINFO mi;
     mi.cbSize = sizeof(mi);
@@ -592,15 +760,24 @@ static void save_ini_file(HWND hwnd) {
     fprintf(f, "WindowH=%ld\n", (long)(wr.bottom - wr.top));
     fprintf(f, "LastAnnotation=%s\n", last);
     fprintf(f, "FontSize=%d\n", ann_font_size);
+    fprintf(f, "ListIndex=%d\n", ini_list_index);
+    fprintf(f, "TemplateMode=%d\n", ini_template_mode);
+    fprintf(f, "SaveFolder=%s\n", ini_save_folder);
 
     fprintf(f, "\n[Annotations]\n");
     fprintf(f, "; label|entire annotation function call\n");
     for (int i = 0; i < ann_def_count; i++)
         fprintf(f, "%s|%s\n", ann_defs[i].label, ann_defs[i].call);
 
+    fprintf(f, "\n[CommonFiles]\n");
+    fprintf(f, "; commonly used files, pipe-delimited: path|description|path|description|\n");
+    fprintf(f, "Files=");
+    for (int i = 0; i < common_file_count; i++)
+        fprintf(f, "%s|%s|", common_files[i].path, common_files[i].desc);
+    fprintf(f, "\n");
+
     fclose(f);
 }
-
 static int wrap_annot_lines(HDC hdc, const char* text, int max_w,
                             char lines[][256], int max_lines) {
     int n = 0;
@@ -694,7 +871,7 @@ static void render_text_annots(HDC hdc) {
 }
 
 static void place_annotation_call(HWND hwnd, int sx, int sy) {
-    if (!current_doc.is_loaded || num_text_annots >= MAX_TEXT_ANNOTS) return;
+    if (!current_doc.is_loaded || current_doc.current_page < 0) return;
 
     double px, py;
     screen_to_page(sx, sy, &px, &py);
@@ -702,34 +879,12 @@ static void place_annotation_call(HWND hwnd, int sx, int sy) {
     char text[256] = "TEXT";
     int align = 0;
     double rot = 0.0;
-    double x2 = px;
-    double y2 = py;
 
     if (cur_ann_def >= 0 && cur_ann_def < ann_def_count) {
         const char* call = ann_defs[cur_ann_def].call;
         const char* lp = strchr(call, '(');
         const char* q = lp ? strchr(lp, '"') : NULL;
         const char* close = lp ? strchr(lp, ')') : NULL;
-
-        double pre[8] = {0};
-        int npre = 0;
-        const char* p = lp ? lp + 1 : NULL;
-        while (p && npre < 8) {
-            while (*p == ' ' || *p == '\t') p++;
-            if (!*p || *p == '"' || *p == ')' || (q && p >= q) || (close && p >= close)) break;
-            char* endp;
-            double v = strtod(p, &endp);
-            if (endp == p) break;
-            pre[npre++] = v;
-            p = endp;
-            while (*p == ' ' || *p == '\t') p++;
-            if (*p == ',') p++;
-        }
-
-        if (npre >= 4) {
-            x2 = px + (pre[2] - pre[0]);
-            y2 = py + (pre[3] - pre[1]);
-        }
 
         if (q && (!close || q < close)) {
             char* e = text;
@@ -762,22 +917,21 @@ static void place_annotation_call(HWND hwnd, int sx, int sy) {
         }
     }
 
-    PdfAnnText* t = &text_annots[num_text_annots++];
-    memset(t, 0, sizeof(*t));
-    t->x = px;
-    t->y = py;
-    t->x2 = x2;
-    t->y2 = y2;
-    snprintf(t->text, sizeof(t->text), "%s", text);
-    t->font_size = ann_font_size > 0 ? ann_font_size : 14;
-    t->color = ink_palette[ink_color_idx];
-    t->valid = 1;
-    t->page = current_doc.current_page;
-    t->align = align;
-    t->rot = rot;
+    int fsz = ann_font_size > 0 ? ann_font_size : 14;
+    PdfAnnShape* s = pdf_ann_begin_text(&current_doc.doc, current_doc.current_page,
+                                        px, py, ink_palette[ink_color_idx], text, fsz);
+    if (s) {
+        s->useFill = align;
+        s->rot = rot;
+        PdfVectorAnnotation* ann = ann_current_page();
+        if (ann && ann->shape_count > 0) {
+            sel_text = ann->shape_count - 1;
+        }
+        pdf_ann_save_page(&current_doc.doc, current_doc.current_page);
+    }
+    cache_dirty = 1;
     InvalidateRect(hwnd, NULL, FALSE);
 }
-
 static int selective_erase_at(HWND hwnd, int sx, int sy) {
     if (!current_doc.is_loaded || current_doc.current_page < 0) return 0;
 
@@ -786,49 +940,54 @@ static int selective_erase_at(HWND hwnd, int sx, int sy) {
     int page = current_doc.current_page;
     int erased = 0;
 
+    /* Legacy overlay text list: erase only the single topmost hit. */
     for (int i = num_text_annots - 1; i >= 0; i--) {
         PdfAnnText* t = &text_annots[i];
         if (!t->valid || t->page != page) continue;
         double est_w = (double)strlen(t->text) * (double)t->font_size * 0.6;
         if (est_w < 24.0) est_w = 24.0;
-double line_h = (double)(t->font_size > 0 ? t->font_size : 14);
-double minx = t->x - 8.0;
-double maxx = t->x + est_w + 8.0;
-double miny = t->y - 6.0;
-double maxy = t->y + line_h + 6.0;
+        double line_h = (double)(t->font_size > 0 ? t->font_size : 14);
+        double minx = t->x - 8.0;
+        double maxx = t->x + est_w + 8.0;
+        double miny = t->y - 6.0;
+        double maxy = t->y + line_h + 6.0;
         if (px >= minx && px <= maxx && py >= miny && py <= maxy) {
             for (int m = i; m < num_text_annots - 1; m++) {
                 text_annots[m] = text_annots[m + 1];
             }
             num_text_annots--;
             erased = 1;
+            break;   /* exactly one text item per click */
         }
     }
 
-    if (page < PDF_MAX_PAGES && current_doc.doc.annotations[page].shapes) {
+    if (!erased && page < PDF_MAX_PAGES && current_doc.doc.annotations[page].shapes) {
         PdfVectorAnnotation* ann = &current_doc.doc.annotations[page];
-        double tol = 10.0;
+        /* Erase only the single nearest vector stroke; text shapes (type 4)
+           are handled by their bounding box elsewhere and are skipped here so
+           their anchor point can never cause an unintended erase. */
+        double best = 10.0 * 10.0;
+        int hit = -1;
         for (int s = ann->shape_count - 1; s >= 0; s--) {
             PdfAnnShape* sh = &ann->shapes[s];
-            int hit = 0;
+            if (sh->type == 4 || sh->ptCount <= 0) continue;
             for (int k = 0; k < sh->ptCount; k++) {
                 double dx = sh->ptsX[k] - px;
                 double dy = sh->ptsY[k] - py;
-                if (sqrt(dx * dx + dy * dy) <= tol) {
-                    hit = 1;
-                    break;
+                double d2 = dx * dx + dy * dy;
+                if (d2 <= best) {
+                    best = d2;
+                    hit = s;
                 }
-            }
-            if (hit) {
-                for (int m = s; m < ann->shape_count - 1; m++) {
-                    ann->shapes[m] = ann->shapes[m + 1];
-                }
-                ann->shape_count--;
-                erased = 1;
             }
         }
-        if (erased) {
+        if (hit >= 0) {
+            for (int m = hit; m < ann->shape_count - 1; m++) {
+                ann->shapes[m] = ann->shapes[m + 1];
+            }
+            ann->shape_count--;
             pdf_ann_save_page(&current_doc.doc, page);
+            erased = 1;
         }
     }
 
@@ -838,7 +997,6 @@ double maxy = t->y + line_h + 6.0;
     }
     return erased;
 }
-
 /* ---- Ink stroke editing on the built-in sidecar annotations ---- */
 
 static void ann_begin_stroke(HWND hwnd, int sx, int sy) {
@@ -934,29 +1092,29 @@ static void update_ui_state(void) {
     snprintf(buf, sizeof(buf), "%d%%", (int)(actual_scale * 100));
     SetWindowTextA(hTxtZoom, buf);
 
-    if (current_doc.is_loaded && current_doc.total_pages > 0) {
-        snprintf(buf, sizeof(buf), "PDF Viewer - Page %d of %d", current_doc.current_page + 1, current_doc.total_pages);
-    } else {
-        snprintf(buf, sizeof(buf), "PDF Viewer - Empty");
-    }
+    format_hugo_window_title(&current_doc, buf, sizeof(buf));
     SetWindowTextA(hwndMain, buf);
 }
-
-/* =========================================
-   PDF ENGINE INTEGRATION FUNCTIONS
-   ========================================= */
 
 static void pdf_init_document(PdfDocument* doc) {
     memset(doc, 0, sizeof(PdfDocument));
     doc->page_width = 612.0;   // Default US Letter Width (8.5 in * 72 DPI)
     doc->page_height = 792.0;  // Default US Letter Height (11 in * 72 DPI)
+    clear_all_overlay_text_annots();
 }
 
 static int pdf_load_file_wrapper(PdfDocument* doc, const char* filepath) {
+    if (!doc || !filepath || !filepath[0]) {
+        DBG_LOG("pdf_load_file_wrapper: invalid args");
+        return 0;
+    }
+
     pdf_close_document(doc);
 
     if (!pdf_load_file(&doc->doc, filepath)) {
-        pdf_close(&doc->doc);        /* release partial state from a failed load */
+        DBG_LOG("pdf_load_file failed for: %s (encrypted=%d pages=%d xref=%d)",
+                filepath, doc->doc.encrypted, doc->doc.page_count, doc->doc.xref_count);
+        pdf_close(&doc->doc);
         pdf_init_document(doc);
         return 0;
     }
@@ -967,8 +1125,9 @@ static int pdf_load_file_wrapper(PdfDocument* doc, const char* filepath) {
     doc->total_pages = pdf_get_page_count(&doc->doc);
     if (doc->total_pages <= 0) doc->total_pages = 1;
     doc->current_page = 0;
-    doc->page_width = doc->doc.page_width;
-    doc->page_height = doc->doc.page_height;
+    doc->page_width = doc->doc.page_width > 0.0 ? doc->doc.page_width : 612.0;
+    doc->page_height = doc->doc.page_height > 0.0 ? doc->doc.page_height : 792.0;
+    pdf_page_media_size(&doc->doc, 0, &doc->page_width, &doc->page_height);
 
     return 1;
 }
@@ -993,7 +1152,6 @@ static int pdf_search_text_wrapper(PdfDocument* doc, const char* query, int dire
 }
 
 #ifdef _WIN32
-
 static void pdf_render_page_stub(HDC hdc, PdfDocument* doc, int x, int y, int width, int height) {
     if (!doc->is_loaded) return;
 
@@ -1279,12 +1437,20 @@ static void ann_erase_at(HWND hwnd, int sx, int sy) {
     int pw, ph, ox, oy;
     compute_view(&scale, &pw, &ph, &ox, &oy);
 
-    int hit_idx = ann_hit_test_text(sx, sy);
+    int hit_idx = -1;
+
+    /* 1) Text annotations: only erased when the click lands inside the
+          rendered text bounding box (never on the bare anchor point). */
+    hit_idx = ann_hit_test_text(sx, sy);
+
+    /* 2) Vector strokes/lines: nearest point or segment within tolerance.
+          Type-4 (text) shapes are excluded here so a click near a text
+          anchor but off the glyphs can never erase the text. */
     if (hit_idx < 0) {
         double best_dist2 = 12.0 * 12.0;
         for (int i = ann->shape_count - 1; i >= 0; i--) {
             PdfAnnShape* s = &ann->shapes[i];
-            if (s->ptCount <= 0) continue;
+            if (s->type == 4 || s->ptCount <= 0) continue;
             for (int j = 0; j < s->ptCount; j++) {
                 double px = ox + s->ptsX[j] * scale;
                 double py = oy + s->ptsY[j] * scale;
@@ -1321,18 +1487,20 @@ static void ann_erase_at(HWND hwnd, int sx, int sy) {
         }
     }
 
-    if (hit_idx >= 0 && hit_idx < ann->shape_count) {
-        for (int i = hit_idx; i < ann->shape_count - 1; i++) {
-            ann->shapes[i] = ann->shapes[i + 1];
-        }
-        ann->shape_count--;
-        if (sel_text == hit_idx) sel_text = -1;
-        else if (sel_text > hit_idx) sel_text--;
-        pdf_ann_save_page(&current_doc.doc, current_doc.current_page);
-        ann_sync_font_size_dropdown();
-        cache_dirty = 1;
-        InvalidateRect(hwnd, NULL, FALSE);
+    if (hit_idx < 0 || hit_idx >= ann->shape_count) return;
+
+    /* Erase exactly the one shape that was hit. */
+    for (int i = hit_idx; i < ann->shape_count - 1; i++) {
+        ann->shapes[i] = ann->shapes[i + 1];
     }
+    ann->shape_count--;
+    if (sel_text == hit_idx) sel_text = -1;
+    else if (sel_text > hit_idx) sel_text--;
+
+    pdf_ann_save_page(&current_doc.doc, current_doc.current_page);
+    ann_sync_font_size_dropdown();
+    cache_dirty = 1;
+    InvalidateRect(hwnd, NULL, FALSE);
 }
 static void ann_rotate_selected_text(HWND hwnd, double delta_deg) {
     PdfVectorAnnotation* ann = ann_current_page();
@@ -1669,6 +1837,350 @@ static void open_properties(HWND hwnd) {
     else SetFocus(hwndProps);
 }
 
+/* =========================================
+   OPEN FLOW (ListIndex / TemplateMode)
+   ========================================= */
+
+static void open_document_path(HWND hwnd, const char* path);
+
+/* TemplateMode=1: after opening, offer to save a copy of the PDF plus its
+   annotations (.ann sidecar) into SaveFolder. */
+static void template_copy_prompt(HWND hwnd, const char* pdf_path) {
+    if (!ini_template_mode || !ini_save_folder[0] || !pdf_path || !pdf_path[0]) return;
+    if (!current_doc.is_loaded) return;
+
+    /* Nothing to copy when the opened file already lives in the save folder. */
+    size_t dlen = strlen(ini_save_folder);
+    if (_strnicmp(pdf_path, ini_save_folder, dlen) == 0 &&
+        (pdf_path[dlen] == '\\' || pdf_path[dlen] == '/')) {
+        return;
+    }
+
+    char msg[MAX_PATH + 160];
+    snprintf(msg, sizeof(msg),
+             "TemplateMode is on.\n\nSave a copy of this document (with its annotations) to:\n%s ?",
+             ini_save_folder);
+    if (MessageBoxA(hwnd, msg, "Template Copy", MB_YESNO | MB_ICONQUESTION) != IDYES) return;
+
+    CreateDirectoryA(ini_save_folder, NULL);
+
+    const char* slash = strrchr(pdf_path, '\\');
+    const char* slash2 = strrchr(pdf_path, '/');
+    if (slash2 > slash) slash = slash2;
+    const char* fname = slash ? slash + 1 : pdf_path;
+
+    char dest[MAX_PATH];
+    snprintf(dest, sizeof(dest), "%s\\%s", ini_save_folder, fname);
+
+    if (GetFileAttributesA(dest) != INVALID_FILE_ATTRIBUTES) {
+        snprintf(msg, sizeof(msg),
+                 "A file named '%s' already exists in the save folder.\nOverwrite it?", fname);
+        if (MessageBoxA(hwnd, msg, "Template Copy", MB_YESNO | MB_ICONQUESTION) != IDYES) {
+            char base[MAX_PATH], ext[32];
+            snprintf(base, sizeof(base), "%s", fname);
+            char* dot = strrchr(base, '.');
+            if (dot) { snprintf(ext, sizeof(ext), "%s", dot); *dot = '\0'; }
+            else ext[0] = '\0';
+            SYSTEMTIME st;
+            GetLocalTime(&st);
+            snprintf(dest, sizeof(dest), "%s\\%s_%04d%02d%02d_%02d%02d%02d%s",
+                     ini_save_folder, base, st.wYear, st.wMonth, st.wDay,
+                     st.wHour, st.wMinute, st.wSecond, ext);
+        }
+    }
+
+    if (!CopyFileA(pdf_path, dest, FALSE)) {
+        MessageBoxA(hwnd, "Could not copy the document to the save folder.",
+                    "Template Copy", MB_OK | MB_ICONERROR);
+        return;
+    }
+
+    char ann_dest[300];
+    snprintf(ann_dest, sizeof(ann_dest), "%s.ann", dest);
+    if (!pdf_ann_save_doc_file(&current_doc.doc, ann_dest)) {
+        MessageBoxA(hwnd, "Document copied, but the annotation sidecar could not be written.",
+                    "Template Copy", MB_OK | MB_ICONWARNING);
+        return;
+    }
+
+    snprintf(msg, sizeof(msg), "Template copy saved:\n%s", dest);
+    MessageBoxA(hwnd, msg, "Template Copy", MB_OK | MB_ICONINFORMATION);
+}
+
+static void open_document_path(HWND hwnd, const char* path) {
+    if (!path || !path[0]) return;
+    if (pdf_load_file_wrapper(&current_doc, path)) {
+        pan_x = pan_y = 0;
+        zoom_mode = ZOOM_FIT_PAGE;
+        sel_text = -1;
+        pending_ann_def_idx = -1;
+        dragging_text = FALSE;
+        update_ui_state();
+        InvalidateRect(hwnd, NULL, FALSE);
+        template_copy_prompt(hwnd, path);
+    } else {
+        MessageBoxA(hwnd, path, "Could not open PDF", MB_OK | MB_ICONERROR);
+    }
+}
+
+/* =========================================
+   COMMON-FILE LIST WINDOW (ListIndex=1)
+   ========================================= */
+
+#define IDL_FLT     900
+#define IDL_LIST    901
+#define IDL_OK      902
+#define IDL_CANCEL  903
+typedef struct {
+    char name[MAX_PATH];
+    char path[MAX_PATH];
+    char desc[128];
+    char date[32];
+    long dateval;
+} ListItem;
+
+static ListItem list_items[MAX_COMMON_FILES];
+static int list_item_count = 0;
+static int list_sort_col = 0;    
+/* 0 name, 1 description, 2 date */
+static int list_sort_dir = 1;    
+/* 1 ascending, -1 descending */
+static char list_filter[128] = "";
+static HWND hwndFileList = NULL;
+static HWND hFltEdit = NULL, hFileList = NULL;
+
+static int list_item_cmp(const void* a, const void* b) {
+    const ListItem* x = (const ListItem*)a;
+    const ListItem* y = (const ListItem*)b;
+    int r;
+    if (list_sort_col == 1) {
+        r = _stricmp(x->desc, y->desc);
+    } else if (list_sort_col == 2) {
+        if (x->dateval < y->dateval) r = -1;
+        else if (x->dateval > y->dateval) r = 1;
+        else r = _stricmp(x->date, y->date);
+    } else {
+        r = _stricmp(x->name, y->name);
+    }
+    return r * list_sort_dir;
+}
+
+static void file_list_fill(HWND hList, const char* filter) {
+    if (!hList) return;
+    SendMessageA(hList, WM_SETREDRAW, FALSE, 0);
+    SendMessageA(hList, LVM_DELETEALLITEMS, 0, 0);
+
+    list_item_count = 0;
+    for (int i = 0; i < common_file_count; i++) {
+        ListItem* it = &list_items[list_item_count];
+        const char* slash = strrchr(common_files[i].path, '\\');
+        const char* slash2 = strrchr(common_files[i].path, '/');
+        if (slash2 > slash) slash = slash2;
+        snprintf(it->name, sizeof(it->name), "%s", slash ? slash + 1 : common_files[i].path);
+        snprintf(it->path, sizeof(it->path), "%s", common_files[i].path);
+        snprintf(it->desc, sizeof(it->desc), "%s", common_files[i].desc);
+        if (common_files[i].date[0]) {
+            snprintf(it->date, sizeof(it->date), "%s", common_files[i].date);
+            it->dateval = 0;
+            for (const char* c = it->date; *c; c++) {
+                if (*c >= '0' && *c <= '9') it->dateval = it->dateval * 10L + (*c - '0');
+            }
+        } else {
+            file_date_string(common_files[i].path, it->date, (int)sizeof(it->date), &it->dateval);
+        }
+        if (filter && filter[0]) {
+            if (!stristr(it->name, filter) && !stristr(it->desc, filter) &&
+                !stristr(it->path, filter)) continue;
+        }
+        list_item_count++;
+    }
+
+    if (list_item_count > 1) {
+        qsort(list_items, (size_t)list_item_count, sizeof(ListItem), list_item_cmp);
+    }
+
+    for (int i = 0; i < list_item_count; i++) {
+        LVITEMA lvi;
+        memset(&lvi, 0, sizeof(lvi));
+        lvi.mask = LVIF_TEXT | LVIF_PARAM;
+        lvi.iItem = i;
+        lvi.pszText = list_items[i].name;
+        lvi.lParam = (LPARAM)i;
+        int idx = (int)SendMessageA(hList, LVM_INSERTITEMA, 0, (LPARAM)&lvi);
+        if (idx < 0) continue;
+        const char* subs[2] = { list_items[i].desc, list_items[i].date };
+        for (int s = 0; s < 2; s++) {
+            LVITEMA lv;
+            memset(&lv, 0, sizeof(lv));
+            lv.mask = LVIF_TEXT;
+            lv.iItem = idx;
+            lv.iSubItem = s + 1;
+            lv.pszText = (LPSTR)subs[s];
+            SendMessageA(hList, LVM_SETITEMA, 0, (LPARAM)&lv);
+        }
+    }
+
+    SendMessageA(hList, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(hList, NULL, FALSE);
+}
+
+static void file_list_open_selected(HWND hwnd) {
+    if (!hFileList) return;
+    int sel = (int)SendMessageA(hFileList, LVM_GETNEXTITEM, (WPARAM)-1,
+                                MAKELPARAM(LVNI_SELECTED, 0));
+    if (sel < 0 || sel >= list_item_count) return;
+    char path[MAX_PATH];
+    snprintf(path, sizeof(path), "%s", list_items[sel].path);
+    EnableWindow(hwndMain, TRUE);
+    DestroyWindow(hwndFileList);
+    open_document_path(hwndMain, path);
+}
+
+static LRESULT CALLBACK FileListProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_CREATE: {
+            HFONT hFont = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+            CREATESTRUCTA* cs = (CREATESTRUCTA*)lp;
+
+            HWND hLbl = CreateWindowA("STATIC", "Filter:", WS_CHILD | WS_VISIBLE,
+                                      10, 13, 40, 18, hwnd, NULL, NULL, NULL);
+            hFltEdit = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "",
+                                       WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
+                                       55, 10, 385, 24, hwnd, (HMENU)IDL_FLT, NULL, NULL);
+            HWND hOk = CreateWindowA("BUTTON", "OK",
+                                     WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
+                                     450, 10, 48, 24, hwnd, (HMENU)IDL_OK, NULL, NULL);
+            HWND hCancel = CreateWindowA("BUTTON", "Cancel", WS_CHILD | WS_VISIBLE,
+                                         502, 10, 48, 24, hwnd, (HMENU)IDL_CANCEL, NULL, NULL);
+
+            hFileList = CreateWindowExA(WS_EX_CLIENTEDGE, WC_LISTVIEWA, "",
+                                        WS_CHILD | WS_VISIBLE | WS_TABSTOP |
+                                        LVS_REPORT | LVS_SHOWSELALWAYS | LVS_SINGLESEL,
+                                        10, 42, 540, 310, hwnd, (HMENU)IDL_LIST, NULL, NULL);
+            if (hFileList) {
+                DWORD ex = (DWORD)SendMessageA(hFileList, LVM_GETEXTENDEDLISTVIEWSTYLE, 0, 0);
+                SendMessageA(hFileList, LVM_SETEXTENDEDLISTVIEWSTYLE, 0,
+                             ex | LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES);
+                LVCOLUMNA col;
+                static const char* titles[3] = { "Filename", "Description", "Document Date" };
+                static const int widths[3] = { 220, 220, 90 };
+                for (int i = 0; i < 3; i++) {
+                    memset(&col, 0, sizeof(col));
+                    col.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
+                    col.pszText = (LPSTR)titles[i];
+                    col.cx = widths[i];
+                    col.iSubItem = i;
+                    SendMessageA(hFileList, LVM_INSERTCOLUMNA, (WPARAM)i, (LPARAM)&col);
+                }
+            }
+
+            SendMessageA(hLbl, WM_SETFONT, (WPARAM)hFont, TRUE);
+            SendMessageA(hFltEdit, WM_SETFONT, (WPARAM)hFont, TRUE);
+            SendMessageA(hOk, WM_SETFONT, (WPARAM)hFont, TRUE);
+            SendMessageA(hCancel, WM_SETFONT, (WPARAM)hFont, TRUE);
+
+            list_filter[0] = '\0';
+            file_list_fill(hFileList, "");
+            SetFocus(hFltEdit);
+            (void)cs;
+            return 0;
+        }
+        case WM_SIZE: {
+            int w = LOWORD(lp), h = HIWORD(lp);
+            if (hFltEdit) MoveWindow(hFltEdit, 55, 10, w - 165, 24, TRUE);
+            if (hFileList) MoveWindow(hFileList, 10, 42, w - 20, h - 52, TRUE);
+            return 0;
+        }
+        case WM_COMMAND: {
+            int id = LOWORD(wp);
+            if (id == IDL_FLT && HIWORD(wp) == EN_CHANGE) {
+                GetWindowTextA(hFltEdit, list_filter, (int)sizeof(list_filter));
+                file_list_fill(hFileList, list_filter);
+            } else if (id == IDL_OK) {
+                file_list_open_selected(hwnd);
+            } else if (id == IDL_CANCEL) {
+                DestroyWindow(hwnd);
+            }
+            return 0;
+        }
+        case WM_NOTIFY: {
+            NMHDR* nm = (NMHDR*)lp;
+            if (nm && nm->idFrom == IDL_LIST) {
+                if (nm->code == LVN_COLUMNCLICK) {
+                    NMLISTVIEW* nml = (NMLISTVIEW*)lp;
+                    if (nml->iSubItem == list_sort_col) list_sort_dir = -list_sort_dir;
+                    else { list_sort_col = nml->iSubItem; list_sort_dir = 1; }
+                    file_list_fill(hFileList, list_filter);
+                } else if (nm->code == NM_DBLCLK) {
+                    NMITEMACTIVATE* ia = (NMITEMACTIVATE*)lp;
+                    if (ia->iItem >= 0) file_list_open_selected(hwnd);
+                }
+            }
+            return 0;
+        }
+        case WM_CLOSE:
+            DestroyWindow(hwnd);
+            return 0;
+        case WM_DESTROY:
+            if (hwndMain) EnableWindow(hwndMain, TRUE);
+            if (hwnd == hwndFileList) {
+                hwndFileList = NULL;
+                hFileList = NULL;
+                hFltEdit = NULL;
+            }
+            return 0;
+    }
+    return DefWindowProc(hwnd, msg, wp, lp);
+}
+
+static void open_file_list_window(HWND owner) {
+    if (!owner) owner = hwndMain;
+    if (hwndFileList) { SetFocus(hwndFileList); return; }
+    if (common_file_count <= 0) {
+        MessageBoxA(owner, "No common files are defined in pdfviewer.ini under [CommonFiles].",
+                    "Open PDF", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    InitCommonControls();
+
+    WNDCLASSEXA wc;
+    memset(&wc, 0, sizeof(wc));
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = FileListProc;
+    wc.hInstance = GetModuleHandle(NULL);
+    wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+    wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+    wc.lpszClassName = "PdfFileListClass";
+    RegisterClassExA(&wc);   /* fails harmlessly if already registered */
+
+    EnableWindow(owner, FALSE);
+    hwndFileList = CreateWindowExA(0, "PdfFileListClass", "Open PDF - Common Files",
+                                   WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU |
+                                   WS_MINIMIZEBOX | WS_VISIBLE,
+                                   CW_USEDEFAULT, CW_USEDEFAULT, 570, 420,
+                                   owner, NULL, GetModuleHandle(NULL), NULL);
+    if (!hwndFileList) EnableWindow(owner, TRUE);
+    else SetFocus(hwndFileList);
+}
+
+static void do_open_command(HWND hwnd) {
+    if (ini_list_index) {
+        open_file_list_window(hwnd);
+        return;
+    }
+    OPENFILENAMEA ofn;
+    char szFile[MAX_PATH] = {0};
+    memset(&ofn, 0, sizeof(ofn));
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = hwnd;
+    ofn.lpstrFile = szFile;
+    ofn.nMaxFile = sizeof(szFile);
+    ofn.lpstrFilter = "PDF Files\0*.pdf\0All Files\0*.*\0";
+    ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST;
+    if (GetOpenFileNameA(&ofn)) {
+        open_document_path(hwnd, szFile);
+    }
+}
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine, int nCmdShow) {
     (void)hInstance;
     (void)hPrevInstance;
@@ -1804,34 +2316,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             int wmCode = HIWORD(wParam);
             DBG_LOG("WM_COMMAND id=%d code=%d", wmId, wmCode);
             switch (wmId) {
-                case ID_BTN_OPEN: {
-                    OPENFILENAMEA ofn;
-                    char szFile[MAX_PATH] = {0};
-                    memset(&ofn, 0, sizeof(ofn));
-                    ofn.lStructSize = sizeof(ofn);
-                    ofn.hwndOwner = hwnd;
-                    ofn.lpstrFile = szFile;
-                    ofn.nMaxFile = sizeof(szFile);
-                    ofn.lpstrFilter = "PDF Files\0*.pdf\0All Files\0*.*\0";
-                    ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST;
-                    DBG_LOG("opening file dialog...");
-                    if (GetOpenFileNameA(&ofn)) {
-                        DBG_LOG("selected file: %s", szFile);
-                        if (pdf_load_file_wrapper(&current_doc, szFile)) {
-                            DBG_LOG("pdf_load_file_wrapper ok pages=%d", current_doc.total_pages);
-                            pan_x = pan_y = 0;
-                            zoom_mode = ZOOM_FIT_PAGE;
-                            sel_text = -1;
-                            pending_ann_def_idx = -1;
-                            update_ui_state();
-                            InvalidateRect(hwnd, NULL, FALSE);
-                        } else {
-                            DBG_LOG("pdf_load_file_wrapper failed");
-                        }
-                    }
+                case ID_BTN_OPEN:
+                    DBG_LOG("ID_BTN_OPEN list_index=%d", ini_list_index);
+                    do_open_command(hwnd);
                     SetFocus(hwnd);
                     break;
-                }
                 case ID_BTN_CLOSE:
                     DBG_LOG("ID_BTN_CLOSE");
                     sel_text = -1;
@@ -1848,6 +2337,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     if (current_doc.is_loaded && current_doc.total_pages > 0) {
                         current_doc.current_page = 0;
                         sel_text = -1;
+                        sync_current_page_size();
                     }
                     DBG_LOG("ID_BTN_FIRST page=%d", current_doc.current_page);
                     update_ui_state(); InvalidateRect(hwnd, NULL, FALSE); SetFocus(hwnd);
@@ -1856,6 +2346,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     if (current_doc.is_loaded && current_doc.total_pages > 0) {
                         current_doc.current_page = (current_doc.current_page - 1 + current_doc.total_pages) % current_doc.total_pages;
                         sel_text = -1;
+                        sync_current_page_size();
                     }
                     DBG_LOG("ID_BTN_PREV page=%d", current_doc.current_page);
                     update_ui_state(); InvalidateRect(hwnd, NULL, FALSE); SetFocus(hwnd);
@@ -1864,6 +2355,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     if (current_doc.is_loaded && current_doc.total_pages > 0) {
                         current_doc.current_page = (current_doc.current_page + 1) % current_doc.total_pages;
                         sel_text = -1;
+                        sync_current_page_size();
                     }
                     DBG_LOG("ID_BTN_NEXT page=%d", current_doc.current_page);
                     update_ui_state(); InvalidateRect(hwnd, NULL, FALSE); SetFocus(hwnd);
@@ -1872,6 +2364,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     if (current_doc.is_loaded && current_doc.total_pages > 0) {
                         current_doc.current_page = current_doc.total_pages - 1;
                         sel_text = -1;
+                        sync_current_page_size();
                     }
                     DBG_LOG("ID_BTN_LAST page=%d", current_doc.current_page);
                     update_ui_state(); InvalidateRect(hwnd, NULL, FALSE); SetFocus(hwnd);
@@ -1884,6 +2377,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     if (p >= 0 && p < current_doc.total_pages) {
                         current_doc.current_page = p;
                         sel_text = -1;
+                        sync_current_page_size();
                         update_ui_state();
                         InvalidateRect(hwnd, NULL, FALSE);
                     }
@@ -1906,6 +2400,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     update_ui_state(); InvalidateRect(hwnd, NULL, FALSE); SetFocus(hwnd);
                     break;
                 case ID_BTN_ZOOM_IN:
+                    sync_current_page_size();
                     DBG_LOG("ID_BTN_ZOOM_IN loaded=%d pw=%.1f ph=%.1f", current_doc.is_loaded, current_doc.page_width, current_doc.page_height);
                     if (current_doc.is_loaded && current_doc.page_width > 0 && current_doc.page_height > 0) {
                         if (zoom_mode != ZOOM_CUSTOM) {
@@ -1920,6 +2415,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     SetFocus(hwnd);
                     break;
                 case ID_BTN_ZOOM_OUT: {
+                    sync_current_page_size();
                     DBG_LOG("ID_BTN_ZOOM_OUT loaded=%d pw=%.1f ph=%.1f", current_doc.is_loaded, current_doc.page_width, current_doc.page_height);
                     if (current_doc.is_loaded && current_doc.page_width > 0 && current_doc.page_height > 0) {
                         double min_zoom = min((double)(win_width - 40) / current_doc.page_width, (double)(win_height - 40) / current_doc.page_height);
@@ -2071,14 +2567,19 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 case ID_BTN_ERASE:
                     DBG_LOG("ID_BTN_ERASE loaded=%d page=%d", current_doc.is_loaded, current_doc.current_page);
                     if (current_doc.is_loaded && current_doc.current_page >= 0) {
+                        if (GetCapture() == hwnd) ReleaseCapture();
                         is_drawing = FALSE;
                         dragging_text = FALSE;
+                        is_panning = FALSE;
+                        is_selective_erasing = FALSE;
+                        did_erase_on_click = FALSE;
                         sel_text = -1;
                         pending_ann_def_idx = -1;
                         cur_stroke = NULL;
-                        pdf_ann_clear_page(&current_doc.doc, current_doc.current_page);
+                        cur_stroke_page = -1;
+                        clear_page_all_annotations(current_doc.current_page);
                         cache_dirty = 1;
-                        InvalidateRect(hwnd, NULL, FALSE);
+                        RedrawWindow(hwnd, NULL, NULL, RDW_INVALIDATE | RDW_ERASE);
                     }
                     SetFocus(hwnd);
                     break;
@@ -2312,10 +2813,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 if (wParam == VK_RIGHT || wParam == VK_DOWN || wParam == VK_NEXT || wParam == VK_SPACE) {
                     current_doc.current_page = (current_doc.current_page + 1) % current_doc.total_pages;
                     sel_text = -1;
+                    sync_current_page_size();
                     update_ui_state(); InvalidateRect(hwnd, NULL, FALSE);
                 } else if (wParam == VK_LEFT || wParam == VK_UP || wParam == VK_PRIOR) {
                     current_doc.current_page = (current_doc.current_page - 1 + current_doc.total_pages) % current_doc.total_pages;
                     sel_text = -1;
+                    sync_current_page_size();
                     update_ui_state(); InvalidateRect(hwnd, NULL, FALSE);
                 }
             }
@@ -2450,7 +2953,10 @@ void show_pdf_viewer_window(void) {
     wc.lpszClassName = "PdfViewerGDIClass";
     RegisterClassExA(&wc);
 
-    HWND hwnd = CreateWindowExA(0, "PdfViewerGDIClass", "PDF Viewer",
+    char init_title[512];
+    format_hugo_window_title(&current_doc, init_title, sizeof(init_title));
+
+    HWND hwnd = CreateWindowExA(0, "PdfViewerGDIClass", init_title,
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_VISIBLE,
         CW_USEDEFAULT, CW_USEDEFAULT, win_width, win_height,
         NULL, NULL, wc.hInstance, NULL);
