@@ -254,7 +254,7 @@ typedef struct {
     int collect;
     PdfTextItem* items;
     int item_count, item_max;
-    const char* highlight_text;
+    const PdfMatch* active_match;
     PdfResEntry fonts[PDF_MAX_RES_ENTRIES];
     int font_count;
     PdfResEntry xobjs[PDF_MAX_RES_ENTRIES];
@@ -266,7 +266,6 @@ typedef struct {
     double base_ctm[6];
     int use_base;
 } PdfRendCtx;
-
 typedef struct {
     PdfRendCtx* ctx;
     PdfGState gs[PDF_GSTATE_STACK];
@@ -281,13 +280,14 @@ typedef struct {
     int touni_count;
 } PdfInterp;
 
+
 /* ================= Public API Declarations ================= */
 
 int pdf_load_file(PdfDoc* doc, const char* filepath);
 void pdf_close(PdfDoc* doc);
 int pdf_get_page_count(PdfDoc* doc);
 void pdf_render_page(HDC hdc, PdfDoc* doc, int page_idx, int x, int y, int width, int height);
-int pdf_search_text(PdfDoc* doc, const char* query, int direction);
+static int pdf_search_text(PdfDoc* doc, const char* query, int direction);
 int pdf_save_flattened(PdfDoc* doc, const char* out_filepath);
 int pdf_get_info_fields(PdfDoc* doc, PdfInfoFields* out);
 int pdf_save_with_info(PdfDoc* doc, const char* out_filepath, const PdfInfoFields* fields);
@@ -309,6 +309,75 @@ static void pdf_interpret_stream(PdfRendCtx* ctx, const char* data, size_t len, 
 static const char* pdf_get_object_data(PdfDoc* doc, int id);
 static int pdf_page_rotate(const char* page_obj);
 static void pdf_ctm_apply(const double* m, double x, double y, double* ox, double* oy);
+
+static int pdf_get_content_ids(const char* page_obj, int* ids, int max);
+static void pdf_extract_stream_doc(PdfDoc* doc, const char* obj_ptr,
+                                   char** out_stream, size_t* out_len);
+static int pdf_is_active_match_run(const PdfRendCtx* ctx, const PdfGState* gs,
+                                   const char* run_text);
+static int pdf_extract_page_stream_buf(PdfDoc* doc, int page_idx,
+                                       unsigned char** out_buf, size_t* out_len) {
+    if (!out_buf || !out_len) return -1;
+    *out_buf = NULL;
+    *out_len = 0;
+    if (!doc || page_idx < 0 || page_idx >= doc->page_count) return -1;
+
+    int page_id = doc->page_obj_ids[page_idx];
+    const char* page_obj = pdf_get_object_data(doc, page_id);
+    if (!page_obj) return -1;
+
+    int content_ids[16];
+    int n = pdf_get_content_ids(page_obj, content_ids, 16);
+    if (n <= 0) return -1;
+
+    size_t total = 0;
+    unsigned char* combined = NULL;
+
+    for (int s = 0; s < n; s++) {
+        const char* content_obj = pdf_get_object_data(doc, content_ids[s]);
+        if (!content_obj) continue;
+        char* part = NULL;
+        size_t part_len = 0;
+        pdf_extract_stream_doc(doc, content_obj, &part, &part_len);
+        if (part && part_len > 0) {
+            unsigned char* nb = (unsigned char*)realloc(combined, total + part_len + 1);
+            if (!nb) {
+                free(part);
+                free(combined);
+                return -1;
+            }
+            combined = nb;
+            memcpy(combined + total, part, part_len);
+            total += part_len;
+            combined[total] = '\0';
+        }
+        free(part);
+    }
+
+    if (!combined || total == 0) {
+        free(combined);
+        return -1;
+    }
+
+    *out_buf = combined;
+    *out_len = total;
+    return 0;
+}
+static void pdf_str_to_lower_copy(char* dst, const char* src, size_t dst_size) {
+    if (!dst || dst_size == 0) return;
+    if (!src) {
+        dst[0] = '\0';
+        return;
+    }
+    size_t i = 0;
+    while (src[i] != '\0' && i + 1 < dst_size) {
+        unsigned char c = (unsigned char)src[i];
+        dst[i] = (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : (char)c;
+        i++;
+    }
+    dst[i] = '\0';
+}
+
 static int pdf_resolve_page_box_and_rot(PdfDoc* doc, int page_id,
                                         double* out_w, double* out_h, int* out_rot) {
     double w = (doc && doc->page_width > 0.0) ? doc->page_width : 612.0;
@@ -2790,6 +2859,20 @@ static double pdf_draw_text(PdfRendCtx* ctx, const PdfGState* gs, const char* s,
         SetBkMode(ctx->hdc, TRANSPARENT);
         SetTextAlign(ctx->hdc, TA_LEFT | TA_BASELINE);
         if (tr_visible && nu > 0) {
+            char u8[512];
+            int u8_len = WideCharToMultiByte(CP_UTF8, 0, wunits, nu, u8, (int)sizeof(u8) - 1, NULL, NULL);
+            if (u8_len > 0) {
+                u8[u8_len] = '\0';
+                if (pdf_is_active_match_run(ctx, gs, u8)) {
+                    SIZE ext;
+                    if (GetTextExtentPoint32W(ctx->hdc, wunits, nu, &ext)) {
+                        HBRUSH hb = CreateSolidBrush(RGB(255, 255, 0));
+                        RECT rc = { dx - 2, dy - h, dx + ext.cx + 2, dy + 3 };
+                        FillRect(ctx->hdc, &rc, hb);
+                        DeleteObject(hb);
+                    }
+                }
+            }
             TextOutW(ctx->hdc, dx, dy, wunits, nu);
         }
         double adv_px = 0.0;
@@ -2817,13 +2900,34 @@ static double pdf_draw_text(PdfRendCtx* ctx, const PdfGState* gs, const char* s,
     SetTextAlign(ctx->hdc, TA_LEFT | TA_BASELINE);
 
     if (tr_visible) {
-        if (ctx->highlight_text && ctx->highlight_text[0] &&
-            len == (int)strlen(ctx->highlight_text) &&
-            strncmp(ctx->highlight_text, s, (size_t)len) == 0) {
+        int slen = len < 511 ? len : 511;
+        char run_buf[512];
+        memcpy(run_buf, s, (size_t)slen);
+        run_buf[slen] = '\0';
+
+        if (pdf_is_active_match_run(ctx, gs, run_buf)) {
+            char s_low[512], q_low[256];
+            pdf_str_to_lower_copy(s_low, run_buf, sizeof(s_low));
+            pdf_str_to_lower_copy(q_low, ctx->active_match->text, sizeof(q_low));
+
+            const char* hit = q_low[0] ? strstr(s_low, q_low) : NULL;
+            int match_off = hit ? (int)(hit - s_low) : 0;
+            int match_len = hit ? (int)strlen(q_low) : slen;
+            if (match_off < 0) match_off = 0;
+            if (match_off > slen) match_off = slen;
+            if (match_off + match_len > slen) match_len = slen - match_off;
+
+            int hx = dx, hw = 0;
             SIZE ext;
-            if (GetTextExtentPoint32A(ctx->hdc, s, len, &ext)) {
+            if (match_off > 0 && GetTextExtentPoint32A(ctx->hdc, run_buf, match_off, &ext)) {
+                hx = dx + ext.cx;
+            }
+            if (match_len > 0 && GetTextExtentPoint32A(ctx->hdc, run_buf + match_off, match_len, &ext)) {
+                hw = ext.cx;
+            }
+            if (hw > 0) {
                 HBRUSH hb = CreateSolidBrush(RGB(255, 255, 0));
-                RECT rc = { dx - 2, dy - h, dx + ext.cx + 2, dy + 3 };
+                RECT rc = { hx - 1, dy - h, hx + hw + 1, dy + 3 };
                 FillRect(ctx->hdc, &rc, hb);
                 DeleteObject(hb);
             }
@@ -2898,6 +3002,23 @@ static void pdf_paint_path(PdfRendCtx* ctx, const PdfGState* gs, const PdfPath* 
     }
 }
 
+static int pdf_is_active_match_run(const PdfRendCtx* ctx, const PdfGState* gs,
+                                   const char* run_text) {
+    if (!ctx || !gs || !run_text || !run_text[0]) return 0;
+    const PdfMatch* m = ctx->active_match;
+    if (!m || m->page_idx != ctx->page_idx || !m->text[0]) return 0;
+
+    double ux = 0.0, uy = 0.0;
+    pdf_ctm_apply(gs->ctm, gs->tm[4], gs->tm[5], &ux, &uy);
+    if (fabs(ux - m->x) > 1.5 || fabs(uy - m->y) > 1.5) return 0;
+
+    char run_low[512];
+    char match_low[256];
+    pdf_str_to_lower_copy(run_low, run_text, sizeof(run_low));
+    pdf_str_to_lower_copy(match_low, m->text, sizeof(match_low));
+
+    return (strstr(run_low, match_low) != NULL || strstr(match_low, run_low) != NULL);
+}
 static int pdf_img_sample(const unsigned char* row, size_t bit_off, int bpc) {
     int v = 0, b;
     for (b = 0; b < bpc; b++) {
@@ -4673,14 +4794,28 @@ static void pdf_load_embedded_fonts(PdfDoc* doc) {
 }
 
 static void pdf_build_search_index(PdfDoc* doc) {
+    if (!doc) return;
+
     doc->search_index.match_count = 0;
     doc->search_index.current_match_idx = -1;
+
+    if (doc->page_count <= 0 || PDF_MAX_MATCHES <= 0) return;
+
+    int cap = 4096;
+    PdfTextItem* items = (PdfTextItem*)malloc((size_t)cap * sizeof(PdfTextItem));
+    if (!items) return;
+
     for (int p = 0; p < doc->page_count; p++) {
-        PdfTextItem items[128];
-        int n = pdf_collect_page_text(doc, p, items, 128);
+        int n = pdf_collect_page_text(doc, p, items, cap);
+        if (n <= 0) continue;
+        if (n > cap) n = cap;
+
         for (int i = 0; i < n; i++) {
             if (items[i].text[0] == '\0') continue;
-            if (doc->search_index.match_count >= PDF_MAX_MATCHES) return;
+            if (doc->search_index.match_count >= PDF_MAX_MATCHES) {
+                free(items);
+                return;
+            }
             PdfMatch* m = &doc->search_index.matches[doc->search_index.match_count++];
             strncpy(m->text, items[i].text, sizeof(m->text) - 1);
             m->text[sizeof(m->text) - 1] = '\0';
@@ -4689,6 +4824,16 @@ static void pdf_build_search_index(PdfDoc* doc) {
             m->y = items[i].y;
         }
     }
+
+    char dbg[256];
+    wsprintfA(dbg, "[search-idx] pages=%d matches=%d first_page=%d last_page=%d\n",
+              doc->page_count,
+              doc->search_index.match_count,
+              doc->search_index.match_count > 0 ? doc->search_index.matches[0].page_idx : -1,
+              doc->search_index.match_count > 0 ? doc->search_index.matches[doc->search_index.match_count - 1].page_idx : -1);
+    OutputDebugStringA(dbg);
+
+    free(items);
 }
 
 void pdf_close(PdfDoc* doc) {
@@ -4836,6 +4981,7 @@ int pdf_get_page_count(PdfDoc* doc) {
     return doc ? doc->page_count : 0;
 }
 
+
 void pdf_render_page(HDC hdc, PdfDoc* doc, int page_idx, int x, int y, int width, int height) {
     if (!hdc || !doc || page_idx < 0 || page_idx >= doc->page_count || width <= 0 || height <= 0) {
         DBG_LOG("pdf_render_page: invalid args (hdc=%p, doc=%p, page_idx=%d, w=%d, h=%d)",
@@ -4897,7 +5043,7 @@ void pdf_render_page(HDC hdc, PdfDoc* doc, int page_idx, int x, int y, int width
         doc->search_index.current_match_idx < doc->search_index.match_count) {
         PdfMatch* m = &doc->search_index.matches[doc->search_index.current_match_idx];
         if (m->page_idx == page_idx) {
-            ctx.highlight_text = m->text;
+            ctx.active_match = m;
         }
     }
 
@@ -4994,33 +5140,38 @@ void pdf_render_page(HDC hdc, PdfDoc* doc, int page_idx, int x, int y, int width
     }
 }
 
-int pdf_search_text(PdfDoc* doc, const char* query, int direction) {
-    if (!doc || !query || !query[0] || doc->search_index.match_count == 0) return -1;
-    int total = doc->search_index.match_count;
-    int start = doc->search_index.current_match_idx;
-    if (start < 0 || start >= total) start = (direction >= 0) ? -1 : total;
+static int pdf_search_text(PdfDoc* doc, const char* query, int direction) {
+    if (!doc || !query || query[0] == '\0') return -1;
+    PdfSearchIndex* idx = &doc->search_index;
+    if (idx->match_count <= 0) {
+        idx->current_match_idx = -1;
+        return -1;
+    }
 
     char q_low[256];
-    strncpy(q_low, query, sizeof(q_low) - 1);
-    q_low[sizeof(q_low) - 1] = '\0';
-    for (int i = 0; q_low[i]; i++) q_low[i] = (char)tolower((unsigned char)q_low[i]);
+    pdf_str_to_lower_copy(q_low, query, sizeof(q_low));
 
-    for (int step = 1; step <= total; step++) {
-        int idx = (direction >= 0) ? ((start + step) % total)
-                                 : ((start - step + total * 4) % total);
-        char t_low[256];
-        strncpy(t_low, doc->search_index.matches[idx].text, sizeof(t_low) - 1);
-        t_low[sizeof(t_low) - 1] = '\0';
-        for (int i = 0; t_low[i]; i++) t_low[i] = (char)tolower((unsigned char)t_low[i]);
+    int step = (direction < 0) ? -1 : 1;
+    int start = idx->current_match_idx;
+    if (start < 0 || start >= idx->match_count) {
+        start = (step > 0) ? (idx->match_count - 1) : 0;
+    }
 
-        if (strstr(t_low, q_low) != NULL) {
-            doc->search_index.current_match_idx = idx;
-            return doc->search_index.matches[idx].page_idx;
+    for (int k = 1; k <= idx->match_count; k++) {
+        int pos = (start + k * step) % idx->match_count;
+        if (pos < 0) pos += idx->match_count;
+
+        char item_low[512];
+        pdf_str_to_lower_copy(item_low, idx->matches[pos].text, sizeof(item_low));
+        if (strstr(item_low, q_low) != NULL) {
+            idx->current_match_idx = pos;
+            return idx->matches[pos].page_idx;
         }
     }
+
+    idx->current_match_idx = -1;
     return -1;
 }
-
 int pdf_save_flattened(PdfDoc* doc, const char* out_filepath) {
     if (!doc || !out_filepath || !out_filepath[0] || doc->page_count <= 0) return 0;
 
@@ -5322,6 +5473,23 @@ int pdf_save_with_info(PdfDoc* doc, const char* out_filepath, const PdfInfoField
 
 int pdf_get_page_text_items(PdfDoc* doc, int page_idx, PdfTextItem* items, int max_items) {
     return pdf_collect_page_text(doc, page_idx, items, max_items);
+}
+
+static int scratch_reset_and_append(ScratchText *s, const char *add, size_t add_len) {
+    if (s->len + add_len + 1 > s->cap) {
+        size_t next_cap = s->cap ? s->cap * 2 : 4096;
+        while (next_cap < s->len + add_len + 1) next_cap *= 2;
+        char *nb = (char *)realloc(s->buf, next_cap);
+        if (!nb) return -1;
+        s->buf = nb;
+        s->cap = next_cap;
+    }
+    if (add_len > 0) {
+        memcpy(s->buf + s->len, add, add_len);
+        s->len += add_len;
+    }
+    s->buf[s->len] = '\0';
+    return 0;
 }
 
 int pdf_get_page_text(PdfDoc* doc, int page_idx, char* out, int out_size) {
