@@ -3,9 +3,9 @@
  * Description: Win32 Native On-Screen Keyboard for Windows LiveCD / WinPE.
  *              - English QWERTY Layout with crisp Square Keys.
  *              - Esc key, Fn layer (F1-F12, Nav, PrtScn, symbols), Arrow keys, Set button.
- *              - Top grab bar with Hide, Docking toggle (Bottom/Top/Floating), and Paste Clipboard.
+ *              - Top grab bar with Resize, Hide, Docking toggle (Bottom/Top/Floating), and Paste Clipboard.
  *              - Sticky modifiers (Left Ctrl, Left Shift, Win, Right Ctrl, Right Alt, Caps).
- *              - Configurable auto-repeat, auto-popup on text focus, and height presets.
+ *              - Configurable auto-repeat, auto-popup on text focus, and height/mini presets.
  *              - Timer-based polling engine (bypasses WinEventHook hangs).
  *              - IPC Rescue: Running the exe twice forces it open.
  * License: Released into the Public Domain.
@@ -38,6 +38,7 @@
 #define ID_TRAY_STICKY_LSHIFT 9989
 #define ID_TRAY_AUTO_POPUP    9988
 #define ID_TRAY_SKIP_UNDOCKED 9987
+#define ID_TRAY_H_MINI        9986
 #define ID_TIMER_FOCUS        1
 #define ID_TIMER_REPEAT_DELAY 2
 #define ID_TIMER_REPEAT_RATE  3
@@ -52,8 +53,10 @@ HFONT hFontNormal, hFontSmall;
 
 // Settings
 int g_oskHeight = 320;
+BOOL g_bMiniMode = FALSE;
 BOOL g_bWindowMode = FALSE;
 BOOL g_bDockTop = FALSE;
+int g_floatingX = -1;
 int g_floatingY = -1;
 
 // Options (Defaults)
@@ -80,8 +83,10 @@ BOOL g_bFnLock = FALSE;
 
 int g_hoverKey = -1;
 int g_downKey = -1;
+BOOL g_bSentOnDown = FALSE;
 BOOL g_bDidAutoRepeat = FALSE;
 
+BOOL g_bHoverResize = FALSE;
 BOOL g_bHoverHide = FALSE;
 BOOL g_bHoverPaste = FALSE;
 BOOL g_bHasClipboard = FALSE;
@@ -198,7 +203,136 @@ FnKeyDef fnLayer[] = {
 // Add to Globals:
 HWND g_hLastActiveWnd = NULL;
 
+BOOL g_bLeftAltLock = FALSE;
+static BOOL s_laltDown  = FALSE;
 void SetKeyHardwareState(WORD vk, BOOL bDown);
+
+// --- INI Persistence (only when osk.ini already exists; skip write if unchanged) ---
+
+static void GetOskIniPath(char* outPath, DWORD cchOut) {
+    char exePath[MAX_PATH] = {0};
+    if (GetModuleFileNameA(NULL, exePath, MAX_PATH) == 0) {
+        snprintf(outPath, cchOut, "osk.ini");
+        return;
+    }
+    char* lastSlash = strrchr(exePath, '\\');
+    if (lastSlash) {
+        *(lastSlash + 1) = '\0';
+        snprintf(outPath, cchOut, "%sosk.ini", exePath);
+    } else {
+        snprintf(outPath, cchOut, "osk.ini");
+    }
+}
+
+static BOOL OskIniExists(const char* iniPath) {
+    DWORD attr = GetFileAttributesA(iniPath);
+    if (attr == INVALID_FILE_ATTRIBUTES) return FALSE;
+    if (attr & FILE_ATTRIBUTE_DIRECTORY) return FALSE;
+    return TRUE;
+}
+
+static void NormalizeNewlines(char* buf) {
+    char* src = buf;
+    char* dst = buf;
+    while (*src) {
+        if (*src == '\r') {
+            src++;
+            continue;
+        }
+        *dst++ = *src++;
+    }
+    while (dst > buf && dst[-1] == '\n') {
+        dst--;
+    }
+    *dst = '\0';
+}
+
+static void FormatSettingsIniContent(char* outBuf, size_t cchOut) {
+    BOOL dockBottom = (!g_bWindowMode && !g_bDockTop);
+    BOOL dockTop    = (!g_bWindowMode && g_bDockTop);
+
+    snprintf(outBuf, cchOut,
+             "[Settings]\r\n"
+             "DockBottom=%d\r\n"
+             "DockTop=%d\r\n"
+             "FloatingMode=%d\r\n"
+             "MiniMode=%d\r\n"
+             "Height=%d\r\n"
+             "AutoPopup=%d\r\n"
+             "SkipUndocked=%d\r\n"
+             "AutoRepeat=%d\r\n"
+             "StickyLCtrl=%d\r\n"
+             "StickyLShift=%d\r\n"
+             "StickyWin=%d\r\n",
+             dockBottom      ? 1 : 0,
+             dockTop         ? 1 : 0,
+             g_bWindowMode   ? 1 : 0,
+             g_bMiniMode     ? 1 : 0,
+             g_oskHeight,
+             g_bAutoPopup    ? 1 : 0,
+             g_bSkipUndocked ? 1 : 0,
+             g_bAutoRepeat   ? 1 : 0,
+             g_bStickyLCtrl  ? 1 : 0,
+             g_bStickyLShift ? 1 : 0,
+             g_bStickyWin    ? 1 : 0);
+}
+
+static void LoadSettingsFromIni(void) {
+    char iniPath[MAX_PATH] = {0};
+    GetOskIniPath(iniPath, MAX_PATH);
+    if (!OskIniExists(iniPath)) return;
+
+    const char* section = "Settings";
+    g_bDockTop      = GetPrivateProfileIntA(section, "DockTop",      g_bDockTop      ? 1 : 0, iniPath) != 0;
+    g_bWindowMode   = GetPrivateProfileIntA(section, "FloatingMode", g_bWindowMode   ? 1 : 0, iniPath) != 0;
+    g_bMiniMode     = GetPrivateProfileIntA(section, "MiniMode",     g_bMiniMode     ? 1 : 0, iniPath) != 0;
+    g_oskHeight     = GetPrivateProfileIntA(section, "Height",       g_oskHeight,              iniPath);
+    g_bAutoPopup    = GetPrivateProfileIntA(section, "AutoPopup",    g_bAutoPopup    ? 1 : 0, iniPath) != 0;
+    g_bSkipUndocked = GetPrivateProfileIntA(section, "SkipUndocked", g_bSkipUndocked ? 1 : 0, iniPath) != 0;
+    g_bAutoRepeat   = GetPrivateProfileIntA(section, "AutoRepeat",   g_bAutoRepeat   ? 1 : 0, iniPath) != 0;
+    g_bStickyLCtrl  = GetPrivateProfileIntA(section, "StickyLCtrl",  g_bStickyLCtrl  ? 1 : 0, iniPath) != 0;
+    g_bStickyLShift = GetPrivateProfileIntA(section, "StickyLShift", g_bStickyLShift ? 1 : 0, iniPath) != 0;
+    g_bStickyWin    = GetPrivateProfileIntA(section, "StickyWin",    g_bStickyWin    ? 1 : 0, iniPath) != 0;
+
+    if (g_oskHeight != 240 && g_oskHeight != 320 && g_oskHeight != 400) {
+        g_oskHeight = 320;
+    }
+    if (g_bWindowMode) {
+        g_bDockTop = FALSE;
+    }
+}
+
+static void SaveSettingsToIni(void) {
+    char iniPath[MAX_PATH] = {0};
+    GetOskIniPath(iniPath, MAX_PATH);
+    if (!OskIniExists(iniPath)) return;
+
+    char nextContent[1024] = {0};
+    FormatSettingsIniContent(nextContent, sizeof(nextContent));
+
+    char nextNorm[1024] = {0};
+    snprintf(nextNorm, sizeof(nextNorm), "%s", nextContent);
+    NormalizeNewlines(nextNorm);
+
+    FILE* fp = fopen(iniPath, "rb");
+    if (fp) {
+        char existing[1024] = {0};
+        size_t nRead = fread(existing, 1, sizeof(existing) - 1, fp);
+        fclose(fp);
+        existing[nRead] = '\0';
+        NormalizeNewlines(existing);
+        if (strcmp(existing, nextNorm) == 0) {
+            return;
+        }
+    }
+
+    fp = fopen(iniPath, "wb");
+    if (fp) {
+        fwrite(nextContent, 1, strlen(nextContent), fp);
+        fclose(fp);
+    }
+}
+
 // --- Custom Draw Helpers ---
 
 void DrawSolidRect(HDC hdc, int x, int y, int w, int h, COLORREF col) {
@@ -218,6 +352,25 @@ void DrawSquareRect(HDC hdc, int x, int y, int w, int h, COLORREF col) {
     SelectObject(hdc, oldPen);
     DeleteObject(br);
     DeleteObject(pen);
+}
+
+// Helper for Grab Bar button layout (adapts cleanly to Mini half-width mode)
+void GetGrabBarButtonRects(int w, int grabTop, int grabBottom, RECT* rcResize, RECT* rcHide, RECT* rcPaste) {
+    if (g_bMiniMode) {
+        int resizeX = w / 8;
+        int hideX   = w / 4 + w / 16;
+        int pasteX  = (w * 3) / 4 + w / 16;
+        if (rcResize) { rcResize->left = resizeX - 30; rcResize->top = grabTop; rcResize->right = resizeX + 30; rcResize->bottom = grabBottom; }
+        if (rcHide)   { rcHide->left   = hideX - 28;   rcHide->top   = grabTop; rcHide->right   = hideX + 28;   rcHide->bottom   = grabBottom; }
+        if (rcPaste)  { rcPaste->left  = pasteX - 35;  rcPaste->top  = grabTop; rcPaste->right  = pasteX + 35;  rcPaste->bottom  = grabBottom; }
+    } else {
+        int resizeX = w / 8;
+        int hideX   = w / 4;
+        int pasteX  = (w * 3) / 4;
+        if (rcResize) { rcResize->left = resizeX - 40; rcResize->top = grabTop; rcResize->right = resizeX + 40; rcResize->bottom = grabBottom; }
+        if (rcHide)   { rcHide->left   = hideX - 40;   rcHide->top   = grabTop; rcHide->right   = hideX + 40;   rcHide->bottom   = grabBottom; }
+        if (rcPaste)  { rcPaste->left  = pasteX - 65;  rcPaste->top  = grabTop; rcPaste->right  = pasteX + 65;  rcPaste->bottom  = grabBottom; }
+    }
 }
 
 // --- Tray Icon ---
@@ -272,27 +425,126 @@ void EnsureTargetFocus() {
     }
 }
 
+// Resize the active/target window so it does not obscure the keyboard
+void ResizeActiveWindow() {
+    HWND hTarget = GetForegroundWindow();
+    if (!hTarget || hTarget == hMainWnd || !IsWindow(hTarget)) {
+        hTarget = g_hLastActiveWnd;
+    }
+    if (!hTarget || hTarget == hMainWnd || !IsWindow(hTarget) || IsIconic(hTarget)) {
+        return;
+    }
+
+    if (IsZoomed(hTarget)) {
+        ShowWindow(hTarget, SW_RESTORE);
+    }
+
+    RECT rcWnd, rcOsk, wa;
+    if (!GetWindowRect(hTarget, &rcWnd)) return;
+    if (!GetWindowRect(hMainWnd, &rcOsk)) return;
+
+    SystemParametersInfo(SPI_GETWORKAREA, 0, &wa, 0);
+    int sw = GetSystemMetrics(SM_CXSCREEN);
+    int sh = GetSystemMetrics(SM_CYSCREEN);
+    if (wa.bottom <= 0 || wa.right <= 0) {
+        wa.left = 0; wa.top = 0; wa.right = sw; wa.bottom = sh;
+    }
+
+    const int gap = 2;
+    const int minH = 140;
+
+    int x = rcWnd.left;
+    int y = rcWnd.top;
+    int w = rcWnd.right - rcWnd.left;
+    int h = rcWnd.bottom - rcWnd.top;
+
+    BOOL clampBottom = FALSE;
+    BOOL clampTop = FALSE;
+
+    if (!g_bWindowMode) {
+        if (g_bDockTop) clampTop = TRUE;
+        else clampBottom = TRUE;
+    } else {
+        // Floating mode: clear whichever side of the keyboard overlaps or is closer
+        BOOL overlaps = (rcWnd.bottom > rcOsk.top && rcWnd.top < rcOsk.bottom &&
+                         rcWnd.right > rcOsk.left && rcWnd.left < rcOsk.right);
+        if (overlaps) {
+            int oskMid = (rcOsk.top + rcOsk.bottom) / 2;
+            int wndMid = (rcWnd.top + rcWnd.bottom) / 2;
+            if (wndMid <= oskMid) clampBottom = TRUE;
+            else clampTop = TRUE;
+        } else {
+            if (rcWnd.bottom > rcOsk.top - gap) clampBottom = TRUE;
+            else if (rcWnd.top < rcOsk.bottom + gap) clampTop = TRUE;
+        }
+    }
+
+    if (clampBottom) {
+        int maxBottom = rcOsk.top - gap;
+        if (maxBottom < wa.top + minH) maxBottom = wa.top + minH;
+        if (y + h > maxBottom) {
+            h = maxBottom - y;
+            if (h < minH) {
+                y = maxBottom - minH;
+                if (y < wa.top) y = wa.top;
+                h = maxBottom - y;
+            }
+        }
+    } else if (clampTop) {
+        int minTop = rcOsk.bottom + gap;
+        if (minTop > wa.bottom - minH) minTop = wa.bottom - minH;
+        if (y < minTop) {
+            int oldBottom = y + h;
+            y = minTop;
+            h = oldBottom - y;
+            if (h < minH) {
+                h = minH;
+                if (y + h > wa.bottom) y = wa.bottom - h;
+            }
+        }
+    }
+
+    if (w < 200) w = 200;
+    if (h < 80) h = 80;
+
+    SetWindowPos(hTarget, NULL, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
 // --- Positioning Logic ---
 
 void PositionKeyboard() {
     RECT wa;
     SystemParametersInfo(SPI_GETWORKAREA, 0, &wa, 0);
 
-    int w = GetSystemMetrics(SM_CXSCREEN);
-    int h = GetSystemMetrics(SM_CYSCREEN);
+    int screenW = GetSystemMetrics(SM_CXSCREEN);
+    int screenH = GetSystemMetrics(SM_CYSCREEN);
 
     // WINPE FAILSAFE: If SPI_GETWORKAREA fails or returns 0, use physical screen
     if (wa.bottom <= 0 || wa.right <= 0) {
         wa.left = 0; wa.top = 0;
-        wa.right = w; wa.bottom = h;
+        wa.right = screenW; wa.bottom = screenH;
     }
 
     if (g_oskHeight < 180) g_oskHeight = 180;
-    if (g_oskHeight > h - 100) g_oskHeight = h - 100;
+    if (g_oskHeight > screenH - 100) g_oskHeight = screenH - 100;
+
+    int oskW = g_bMiniMode ? (screenW / 2) : screenW;
+    if (oskW < 320) oskW = 320;
+    if (oskW > screenW) oskW = screenW;
 
     if (g_floatingY == -1) g_floatingY = wa.bottom - g_oskHeight;
+    if (g_floatingX == -1) g_floatingX = wa.left + (screenW - oskW) / 2;
 
+    int x = wa.left;
     int y = 0;
+
+    if (g_bMiniMode) {
+        x = g_bWindowMode ? g_floatingX : (wa.left + (screenW - oskW) / 2);
+        if (x < 0) x = 0;
+        if (x > screenW - oskW) x = screenW - oskW;
+        if (g_bWindowMode) g_floatingX = x;
+    }
+
     if (g_bWindowMode) {
         y = g_floatingY;
     } else if (g_bDockTop) {
@@ -303,13 +555,13 @@ void PositionKeyboard() {
 
     // Keep safely on screen bounds
     if (y < 0) y = 0;
-    if (y > h - g_oskHeight) y = h - g_oskHeight;
+    if (y > screenH - g_oskHeight) y = screenH - g_oskHeight;
     if (g_bWindowMode) g_floatingY = y;
 
-    SetWindowPos(hMainWnd, HWND_TOPMOST, wa.left, y, w, g_oskHeight, SWP_NOACTIVATE | SWP_NOZORDER);
+    SetWindowPos(hMainWnd, HWND_TOPMOST, x, y, oskW, g_oskHeight, SWP_NOACTIVATE);
 
     // Apply strict square edge region to window
-    HRGN hRgn = CreateRectRgn(0, 0, w, g_oskHeight);
+    HRGN hRgn = CreateRectRgn(0, 0, oskW, g_oskHeight);
     SetWindowRgn(hMainWnd, hRgn, TRUE);
 }
 
@@ -317,6 +569,7 @@ void SyncStickyModifiers() {
     static BOOL s_shiftDown = FALSE;
     static BOOL s_lctrlDown = FALSE;
     static BOOL s_rctrlDown = FALSE;
+    static BOOL s_laltDown  = FALSE;
     static BOOL s_raltDown  = FALSE;
     static BOOL s_winDown   = FALSE;
 
@@ -332,6 +585,10 @@ void SyncStickyModifiers() {
         SetKeyHardwareState(VK_RCONTROL, g_bRightCtrlLock);
         s_rctrlDown = g_bRightCtrlLock;
     }
+    if (g_bLeftAltLock != s_laltDown) {
+        SetKeyHardwareState(VK_LMENU, g_bLeftAltLock);
+        s_laltDown = g_bLeftAltLock;
+    }
     if (g_bRightAltLock != s_raltDown) {
         SetKeyHardwareState(VK_RMENU, g_bRightAltLock);
         s_raltDown = g_bRightAltLock;
@@ -341,7 +598,6 @@ void SyncStickyModifiers() {
         s_winDown = g_bWinLock;
     }
 }
-
 void SetKeyHardwareState(WORD vk, BOOL bDown) {
     INPUT in = {0};
     in.type = INPUT_KEYBOARD;
@@ -355,13 +611,16 @@ void SetKeyHardwareState(WORD vk, BOOL bDown) {
 }
 
 void ShowOsk() {
-    if (g_bIsVisible) return;
-    g_bIsVisible = TRUE;
     PositionKeyboard();
-    ShowWindow(hMainWnd, SW_SHOWNOACTIVATE);
+    if (!g_bIsVisible) {
+        g_bIsVisible = TRUE;
+        ShowWindow(hMainWnd, SW_SHOWNOACTIVATE);
+    } else {
+        SetWindowPos(hMainWnd, HWND_TOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
     InvalidateRect(hMainWnd, NULL, FALSE);
 }
-
 void HideOsk() {
     if (!g_bIsVisible) return;
     g_bIsVisible = FALSE;
@@ -434,9 +693,10 @@ void ShowSettingsMenu(HWND hwnd, POINT pt) {
     AppendMenuA(hMenu, MF_STRING | ((!g_bWindowMode && g_bDockTop) ? MF_CHECKED : MF_UNCHECKED), ID_TRAY_DOCK_TOP, "Dock Top");
     AppendMenuA(hMenu, MF_STRING | (g_bWindowMode ? MF_CHECKED : MF_UNCHECKED), ID_TRAY_WINDOW_MODE, "Floating Mode");
     AppendMenuA(hMenu, MF_SEPARATOR, 0, NULL);
-    AppendMenuA(hMenu, MF_STRING | (g_oskHeight == 240 ? MF_CHECKED : MF_UNCHECKED), ID_TRAY_H_SMALL, "Height: Compact (240px)");
-    AppendMenuA(hMenu, MF_STRING | (g_oskHeight == 320 ? MF_CHECKED : MF_UNCHECKED), ID_TRAY_H_MED, "Height: Normal (320px)");
-    AppendMenuA(hMenu, MF_STRING | (g_oskHeight == 400 ? MF_CHECKED : MF_UNCHECKED), ID_TRAY_H_LARGE, "Height: Tall (400px)");
+    AppendMenuA(hMenu, MF_STRING | (g_bMiniMode ? MF_CHECKED : MF_UNCHECKED), ID_TRAY_H_MINI, "Size: Mini (240px, Half Width)");
+    AppendMenuA(hMenu, MF_STRING | ((!g_bMiniMode && g_oskHeight == 240) ? MF_CHECKED : MF_UNCHECKED), ID_TRAY_H_SMALL, "Height: Compact (240px)");
+    AppendMenuA(hMenu, MF_STRING | ((!g_bMiniMode && g_oskHeight == 320) ? MF_CHECKED : MF_UNCHECKED), ID_TRAY_H_MED, "Height: Normal (320px)");
+    AppendMenuA(hMenu, MF_STRING | ((!g_bMiniMode && g_oskHeight == 400) ? MF_CHECKED : MF_UNCHECKED), ID_TRAY_H_LARGE, "Height: Tall (400px)");
     AppendMenuA(hMenu, MF_SEPARATOR, 0, NULL);
     AppendMenuA(hMenu, MF_STRING | (g_bAutoPopup ? MF_CHECKED : MF_UNCHECKED), ID_TRAY_AUTO_POPUP, "Auto Popup Keyboard");
     AppendMenuA(hMenu, MF_STRING | (g_bSkipUndocked ? MF_CHECKED : MF_UNCHECKED), ID_TRAY_SKIP_UNDOCKED, "Skip Undocked Position");
@@ -500,18 +760,20 @@ BOOL IsRepeatableKey(int keyIdx) {
     if (vk == VK_SHIFT && g_bStickyLShift) return FALSE;
     if (vk == VK_RSHIFT) return FALSE;
     if (vk == VK_CONTROL && g_bStickyLCtrl) return FALSE;
-    if (vk == VK_RCONTROL || vk == VK_RMENU) return FALSE;
+    if (vk == VK_RCONTROL || vk == VK_MENU || vk == VK_RMENU) return FALSE;
     if (vk == VK_LWIN && g_bStickyWin) return FALSE;
     return TRUE;
 }
-
 void StopKeyRepeat(HWND hwnd) {
     KillTimer(hwnd, ID_TIMER_REPEAT_DELAY);
     KillTimer(hwnd, ID_TIMER_REPEAT_RATE);
 }
 
 void SendKeystroke(int vkCode) {
-    EnsureTargetFocus();
+    HWND hFg = GetForegroundWindow();
+    if (!hFg) {
+        EnsureTargetFocus();
+    }
 
     // Handle Caps Lock inversion temporarily if Shift isn't already held
     BOOL bTempCapsShift = (g_bCaps && !g_bShiftLock && vkCode >= 'A' && vkCode <= 'Z');
@@ -560,6 +822,10 @@ void SendKeystroke(int vkCode) {
         g_bRightCtrlLock = FALSE;
         bNeedsInvalidate = TRUE;
     }
+    if (g_bLeftAltLock && vkCode != VK_MENU && vkCode != VK_LMENU) {
+        g_bLeftAltLock = FALSE;
+        bNeedsInvalidate = TRUE;
+    }
     if (g_bRightAltLock && vkCode != VK_RMENU) {
         g_bRightAltLock = FALSE;
         bNeedsInvalidate = TRUE;
@@ -574,8 +840,6 @@ void SendKeystroke(int vkCode) {
         InvalidateRect(hMainWnd, NULL, FALSE);
     }
 }
-
-
 void SendKeyByIndex(int keyIdx) {
     if (g_bFnLock && fnLayer[keyIdx].label) {
         if (fnLayer[keyIdx].vk != 0) SendKeystroke(fnLayer[keyIdx].vk);
@@ -591,8 +855,6 @@ BOOL IsInGrabBar(int my) {
     if (!g_bWindowMode && g_bDockTop) return (my >= g_oskHeight - GRAB_BAR_HEIGHT);
     else return (my <= GRAB_BAR_HEIGHT);
 }
-
-// --- UI Rendering ---
 
 void PaintUI(HWND hwnd) {
     PAINTSTRUCT ps;
@@ -623,13 +885,19 @@ void PaintUI(HWND hwnd) {
 
     const char* barText = "";
     if (!g_bWindowMode) {
-        barText = g_bDockTop ? "v   Docked Top   v" : "^   Docked Bottom   ^";
+        if (g_bMiniMode) barText = g_bDockTop ? "v Top v" : "^ Bottom ^";
+        else barText = g_bDockTop ? "v   Docked Top   v" : "^   Docked Bottom   ^";
     }
     DrawTextA(memDC, barText, -1, &grabRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
-    // Render "Hide" Button at 1/4th width
-    int hideX = w / 4;
-    RECT hideRc = { hideX - 40, grabRc.top, hideX + 40, grabRc.bottom };
+    RECT resizeRc, hideRc, pasteRc;
+    GetGrabBarButtonRects(w, grabRc.top, grabRc.bottom, &resizeRc, &hideRc, &pasteRc);
+
+    if (g_bHoverResize) {
+        DrawSolidRect(memDC, resizeRc.left, resizeRc.top, resizeRc.right - resizeRc.left, GRAB_BAR_HEIGHT, RGB(180, 185, 195));
+    }
+    SetTextColor(memDC, RGB(40, 40, 40));
+    DrawTextA(memDC, "Resize", -1, &resizeRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
     if (g_bHoverHide) {
         DrawSolidRect(memDC, hideRc.left, hideRc.top, hideRc.right - hideRc.left, GRAB_BAR_HEIGHT, RGB(180, 185, 195));
@@ -637,23 +905,21 @@ void PaintUI(HWND hwnd) {
     SetTextColor(memDC, RGB(40, 40, 40));
     DrawTextA(memDC, "Hide", -1, &hideRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
-    // Render "Paste Clipboard" Button at 3/4th width when clipboard has content
     if (g_bHasClipboard) {
-        int pasteX = (w * 3) / 4;
-        RECT pasteRc = { pasteX - 65, grabRc.top, pasteX + 65, grabRc.bottom };
         if (g_bHoverPaste) {
             DrawSolidRect(memDC, pasteRc.left, pasteRc.top, pasteRc.right - pasteRc.left, GRAB_BAR_HEIGHT, RGB(180, 185, 195));
         }
         SetTextColor(memDC, CLR_ACCENT);
-        DrawTextA(memDC, "Paste Clipboard", -1, &pasteRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        DrawTextA(memDC, g_bMiniMode ? "Paste" : "Paste Clipboard", -1, &pasteRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
 
     if (!g_bWindowMode && g_bDockTop) DrawSolidRect(memDC, 0, grabRc.top, w, 1, RGB(180, 185, 190));
     else DrawSolidRect(memDC, 0, GRAB_BAR_HEIGHT - 1, w, 1, RGB(180, 185, 190));
 
     // Keyboard Grid
-    int padX = 8, padY = 8;
-    int keyMargin = 4;
+    int padX = g_bMiniMode ? 4 : 8;
+    int padY = 8;
+    int keyMargin = g_bMiniMode ? 2 : 4;
     int rowCount = 5;
 
     int keysAreaHeight = h - GRAB_BAR_HEIGHT - (padY * 2);
@@ -681,6 +947,7 @@ void PaintUI(HWND hwnd) {
                             (layout[i].vk == VK_CAPITAL && g_bCaps && !g_bFnLock) ||
                             (layout[i].vk == VK_CONTROL && g_bLeftCtrlLock) ||
                             (layout[i].vk == VK_RCONTROL && g_bRightCtrlLock && !g_bFnLock) ||
+                            (layout[i].vk == VK_MENU && g_bLeftAltLock && !g_bFnLock) ||
                             (layout[i].vk == VK_RMENU && g_bRightAltLock && !g_bFnLock) ||
                             (layout[i].vk == VK_LWIN && g_bWinLock) ||
                             (layout[i].vk == VK_OSK_FN && g_bFnLock);
@@ -699,7 +966,7 @@ void PaintUI(HWND hwnd) {
                 SelectObject(memDC, isMultiChar ? hFontSmall : hFontNormal);
                 DrawTextW(memDC, fnLayer[i].label, -1, &textRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             } else {
-                SelectObject(memDC, layout[i].isMod ? hFontSmall : hFontNormal);
+                SelectObject(memDC, (layout[i].isMod || g_bMiniMode) ? hFontSmall : hFontNormal);
                 const char* text = (g_bShiftLock || g_bCaps) ? layout[i].shift : layout[i].norm;
                 DrawTextA(memDC, text, -1, &textRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             }
@@ -781,6 +1048,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
                         g_bIsDragging = TRUE;
                         if (!g_bWindowMode) {
                             g_bWindowMode = TRUE;
+                            g_floatingX = g_rcWindowStart.left;
                             g_floatingY = g_rcWindowStart.top;
                             PositionKeyboard();
                         }
@@ -788,6 +1056,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
                 }
 
                 if (g_bIsDragging && g_bWindowMode) {
+                    if (g_bMiniMode) g_floatingX = g_rcWindowStart.left + (pt.x - g_ptGrabStart.x);
                     g_floatingY = g_rcWindowStart.top + (pt.y - g_ptGrabStart.y);
                     PositionKeyboard();
                 }
@@ -802,20 +1071,23 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
                 }
             }
 
-            // Hover logic for Grab Bar buttons (Hide & Paste Clipboard)
+            // Hover logic for Grab Bar buttons (Resize, Hide & Paste Clipboard)
+            BOOL oldHoverResize = g_bHoverResize;
             BOOL oldHoverHide = g_bHoverHide;
             BOOL oldHoverPaste = g_bHoverPaste;
+            g_bHoverResize = FALSE;
             g_bHoverHide = FALSE;
             g_bHoverPaste = FALSE;
 
             if (IsInGrabBar(my)) {
                 RECT rc; GetClientRect(hwnd, &rc);
-                int w = rc.right;
-                int hideX = w / 4;
-                int pasteX = (w * 3) / 4;
-                if (mx >= hideX - 40 && mx <= hideX + 40) {
+                RECT resizeRc, hideRc, pasteRc;
+                GetGrabBarButtonRects(rc.right, 0, GRAB_BAR_HEIGHT, &resizeRc, &hideRc, &pasteRc);
+                if (mx >= resizeRc.left && mx <= resizeRc.right) {
+                    g_bHoverResize = TRUE;
+                } else if (mx >= hideRc.left && mx <= hideRc.right) {
                     g_bHoverHide = TRUE;
-                } else if (g_bHasClipboard && mx >= pasteX - 65 && mx <= pasteX + 65) {
+                } else if (g_bHasClipboard && mx >= pasteRc.left && mx <= pasteRc.right) {
                     g_bHoverPaste = TRUE;
                 }
             }
@@ -833,7 +1105,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
                 }
             }
 
-            if (oldHoverHide != g_bHoverHide || oldHoverPaste != g_bHoverPaste || oldHover != g_hoverKey || g_downKey != -1) {
+            if (oldHoverResize != g_bHoverResize || oldHoverHide != g_bHoverHide ||
+                oldHoverPaste != g_bHoverPaste || oldHover != g_hoverKey) {
                 InvalidateRect(hwnd, NULL, FALSE);
             }
             break;
@@ -845,18 +1118,22 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
 
             if (IsInGrabBar(my)) {
                 RECT rc; GetClientRect(hwnd, &rc);
-                int w = rc.right;
-                int hideX = w / 4;
-                int pasteX = (w * 3) / 4;
+                RECT resizeRc, hideRc, pasteRc;
+                GetGrabBarButtonRects(rc.right, 0, GRAB_BAR_HEIGHT, &resizeRc, &hideRc, &pasteRc);
 
-                if (mx >= hideX - 40 && mx <= hideX + 40) {
+                if (mx >= resizeRc.left && mx <= resizeRc.right) {
+                    ResizeActiveWindow();
+                    return 0;
+                }
+
+                if (mx >= hideRc.left && mx <= hideRc.right) {
                     g_bManualOverride = FALSE;
                     g_hSuppressedWindow = GetForegroundWindow();
                     HideOsk();
                     return 0;
                 }
 
-                if (g_bHasClipboard && mx >= pasteX - 65 && mx <= pasteX + 65) {
+                if (g_bHasClipboard && mx >= pasteRc.left && mx <= pasteRc.right) {
                     EnsureTargetFocus();
                     SendPasteClipboard();
                     return 0;
@@ -875,9 +1152,24 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
                     my >= layout[i].rect.top && my <= layout[i].rect.bottom) {
                     g_downKey = i;
                     g_bDidAutoRepeat = FALSE;
+                    g_bSentOnDown = FALSE;
                     SetCapture(hwnd);
+
+                    int vk = layout[i].vk;
+                    BOOL isToggleKey = (vk == VK_SHIFT || vk == VK_RSHIFT || vk == VK_CAPITAL ||
+                                        vk == VK_CONTROL || vk == VK_RCONTROL ||
+                                        vk == VK_MENU || vk == VK_RMENU ||
+                                        vk == VK_LWIN || vk == VK_OSK_FN || vk == VK_OSK_SETTINGS);
+
+                    if (!isToggleKey || (g_bFnLock && fnLayer[i].label &&
+                        fnLayer[i].vk != VK_APPS && fnLayer[i].vk != VK_SNAPSHOT &&
+                        fnLayer[i].vk != VK_SCROLL && fnLayer[i].vk != VK_PAUSE)) {
+                        SendKeyByIndex(i);
+                        g_bSentOnDown = TRUE;
+                    }
+
                     if (g_bAutoRepeat && IsRepeatableKey(i)) {
-                        SetTimer(hwnd, ID_TIMER_REPEAT_DELAY, 450, NULL);
+                        SetTimer(hwnd, ID_TIMER_REPEAT_DELAY, 350, NULL);
                     }
                     InvalidateRect(hwnd, NULL, FALSE);
                     break;
@@ -892,23 +1184,21 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
                 ReleaseCapture();
 
                 if (!g_bIsDragging) {
-                    if (g_bSkipUndocked) {
-                        g_bWindowMode = FALSE;
-                        g_bDockTop = !g_bDockTop;
-                    } else {
-                        if (!g_bWindowMode && !g_bDockTop) {
-                            g_bDockTop = TRUE;
-                        } else if (!g_bWindowMode && g_bDockTop) {
-                            g_bWindowMode = TRUE;
-                            RECT wa; SystemParametersInfo(SPI_GETWORKAREA, 0, &wa, 0);
-                            g_floatingY = (wa.bottom - wa.top) / 2 - (g_oskHeight / 2);
+                    if (!g_bWindowMode) {
+                        if (g_bSkipUndocked) {
+                            g_bDockTop = !g_bDockTop;
                         } else {
-                            g_bWindowMode = FALSE;
-                            g_bDockTop = FALSE;
+                            if (!g_bDockTop) {
+                                g_bDockTop = TRUE;
+                            } else {
+                                g_bWindowMode = TRUE;
+                                RECT wa; SystemParametersInfo(SPI_GETWORKAREA, 0, &wa, 0);
+                                g_floatingY = (wa.bottom - wa.top) / 2 - (g_oskHeight / 2);
+                            }
                         }
+                        PositionKeyboard();
+                        InvalidateRect(hwnd, NULL, FALSE);
                     }
-                    PositionKeyboard();
-                    InvalidateRect(hwnd, NULL, FALSE);
                 }
                 g_bIsDragging = FALSE;
                 return 0;
@@ -919,13 +1209,15 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
                 int my = (short)HIWORD(lParam);
                 int keyIdx = g_downKey;
                 BOOL didRepeat = g_bDidAutoRepeat;
+                BOOL didSendDown = g_bSentOnDown;
 
                 StopKeyRepeat(hwnd);
                 ReleaseCapture();
                 g_downKey = -1;
                 g_bDidAutoRepeat = FALSE;
+                g_bSentOnDown = FALSE;
 
-                if (!didRepeat &&
+                if (!didRepeat && !didSendDown &&
                     mx >= layout[keyIdx].rect.left && mx <= layout[keyIdx].rect.right &&
                     my >= layout[keyIdx].rect.top && my <= layout[keyIdx].rect.bottom) {
 
@@ -958,6 +1250,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
                             }
                         } else if (vk == VK_RCONTROL) {
                             g_bRightCtrlLock = !g_bRightCtrlLock;
+                            EnsureTargetFocus();
+                            SyncStickyModifiers();
+                        } else if (vk == VK_MENU) {
+                            g_bLeftAltLock = !g_bLeftAltLock;
                             EnsureTargetFocus();
                             SyncStickyModifiers();
                         } else if (vk == VK_RMENU) {
@@ -994,6 +1290,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
             StopKeyRepeat(hwnd);
             g_bGrabTracking = FALSE;
             g_bIsDragging = FALSE;
+            g_bSentOnDown = FALSE;
             if (g_downKey != -1) {
                 g_downKey = -1;
                 g_bDidAutoRepeat = FALSE;
@@ -1042,43 +1339,62 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
                     g_bWindowMode = !g_bWindowMode;
                     PositionKeyboard();
                     InvalidateRect(hwnd, NULL, FALSE);
+                    SaveSettingsToIni();
                     break;
                 case ID_TRAY_DOCK_BOTTOM:
                     g_bWindowMode = FALSE;
                     g_bDockTop = FALSE;
                     PositionKeyboard();
                     InvalidateRect(hwnd, NULL, FALSE);
+                    SaveSettingsToIni();
                     break;
                 case ID_TRAY_DOCK_TOP:
                     g_bWindowMode = FALSE;
                     g_bDockTop = TRUE;
                     PositionKeyboard();
                     InvalidateRect(hwnd, NULL, FALSE);
+                    SaveSettingsToIni();
                     break;
-                case ID_TRAY_H_SMALL:
+                case ID_TRAY_H_MINI:
+                    g_bMiniMode = TRUE;
                     g_oskHeight = 240;
                     PositionKeyboard();
                     InvalidateRect(hwnd, NULL, FALSE);
+                    SaveSettingsToIni();
+                    break;
+                case ID_TRAY_H_SMALL:
+                    g_bMiniMode = FALSE;
+                    g_oskHeight = 240;
+                    PositionKeyboard();
+                    InvalidateRect(hwnd, NULL, FALSE);
+                    SaveSettingsToIni();
                     break;
                 case ID_TRAY_H_MED:
+                    g_bMiniMode = FALSE;
                     g_oskHeight = 320;
                     PositionKeyboard();
                     InvalidateRect(hwnd, NULL, FALSE);
+                    SaveSettingsToIni();
                     break;
                 case ID_TRAY_H_LARGE:
+                    g_bMiniMode = FALSE;
                     g_oskHeight = 400;
                     PositionKeyboard();
                     InvalidateRect(hwnd, NULL, FALSE);
+                    SaveSettingsToIni();
                     break;
                 case ID_TRAY_AUTO_POPUP:
                     g_bAutoPopup = !g_bAutoPopup;
+                    SaveSettingsToIni();
                     break;
                 case ID_TRAY_SKIP_UNDOCKED:
                     g_bSkipUndocked = !g_bSkipUndocked;
+                    SaveSettingsToIni();
                     break;
                 case ID_TRAY_AUTO_REPEAT:
                     g_bAutoRepeat = !g_bAutoRepeat;
                     if (!g_bAutoRepeat) StopKeyRepeat(hwnd);
+                    SaveSettingsToIni();
                     break;
                 case ID_TRAY_STICKY_LCTRL:
                     g_bStickyLCtrl = !g_bStickyLCtrl;
@@ -1087,6 +1403,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
                         SyncStickyModifiers();
                         InvalidateRect(hwnd, NULL, FALSE);
                     }
+                    SaveSettingsToIni();
                     break;
                 case ID_TRAY_STICKY_LSHIFT:
                     g_bStickyLShift = !g_bStickyLShift;
@@ -1095,6 +1412,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
                         SyncStickyModifiers();
                         InvalidateRect(hwnd, NULL, FALSE);
                     }
+                    SaveSettingsToIni();
                     break;
                 case ID_TRAY_STICKY_WIN:
                     g_bStickyWin = !g_bStickyWin;
@@ -1103,16 +1421,19 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
                         SyncStickyModifiers();
                         InvalidateRect(hwnd, NULL, FALSE);
                     }
+                    SaveSettingsToIni();
                     break;
             }
             break;
         }
 
         case WM_DESTROY:
+            SaveSettingsToIni();
             StopKeyRepeat(hwnd);
             g_bShiftLock = FALSE;
             g_bLeftCtrlLock = FALSE;
             g_bRightCtrlLock = FALSE;
+            g_bLeftAltLock = FALSE;
             g_bRightAltLock = FALSE;
             g_bWinLock = FALSE;
             SyncStickyModifiers();
@@ -1136,6 +1457,8 @@ int main(int argc, char *argv[]) {
         if (hExisting) PostMessageA(hExisting, WM_USER_SHOW_MANAGER, 0, 0);
         return 0;
     }
+
+    LoadSettingsFromIni();
 
     WNDCLASSA wc = {0};
     wc.lpfnWndProc = WndProc;
